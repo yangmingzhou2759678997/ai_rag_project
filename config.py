@@ -10,8 +10,9 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://ai_user:[REDACTED_SECRET]@pgm-uf69uxw5f70j1940vo.pg.rds.aliyuncs.com:5432/ai_chat_db"
 
     # JWT配置
-    jwt_secret_key: str = "待填入............................................"
-    jwt_expire_minutes: int = 7 * 24 * 60  # 7天有效期
+    secret_key = "[REDACTED_SECRET]"
+    algorithm = "HS256"
+    access_token_expire_minutes = 1440
 
     # OpenAI配置
     openai_api_key: str = "[REDACTED_SECRET]"
