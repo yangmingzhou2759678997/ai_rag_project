@@ -63,6 +63,22 @@ Windows 需要启用 Linux 容器的 Docker Desktop，并安装 Compose。项目
 
 数据库使用当前 Compose 项目下的命名卷 `postgres_data`。原阿里云 RDS 已退役，本地演示使用独立的 PostgreSQL、密码和数据卷，无需购买云数据库。首次初始化空数据目录时，`docker/init.sql` 启用 pgvector，随后应用启动阶段用 ORM 创建缺失的表，包括带用户外键和索引的 `documents`。普通停止保留数据卷。独立验收需使用独立项目、卷、网络以及绑定到回环地址的空闲测试端口。
 
+#### 恢复本机已验收的演示
+
+从项目根目录在 PowerShell 执行。此演示读取本机私有的 `.env.demo`，该文件已由 Git 忽略，包含现有本地 PostgreSQL 的连接配置及演示所需的模型 Key。请保留现有数据卷对应的数据库密码。已退役 RDS 的历史配置仍可能留在本机根 `.env` 中，直接在宿主机启动 Uvicorn 会读取该文件。
+
+```powershell
+$demo = @('--env-file', '.env.demo', '-f', 'compose.yaml', '-f', 'compose.demo.yaml')
+docker compose @demo config --quiet
+docker compose @demo start --wait
+# 停止并保留容器与数据
+docker compose @demo stop
+# 重新启动正在运行的服务
+docker compose @demo restart
+```
+
+命令按需要分别执行。访问 `http://127.0.0.1:58800/docs`。若现有容器已被移除，从没有同名 `DB_USER`、`DB_PASSWORD`、`DB_NAME` 覆盖变量的 PowerShell 运行 `docker compose @demo up -d --no-build --wait`，复用现有镜像和本地数据卷。演示配置使用支持 `!override` 的 Compose 版本（2.24.4 或更高）。
+
 ### 已有数据库升级
 
 ORM 的 `create_all` 只能创建缺失表。仓库里的 `migrations/001_add_document_user_id.sql` 针对已经有 `public.users` 和 **空的** `public.documents` 的旧库，要求 `READ COMMITTED`。脚本取得排他锁，校验归属列、外键和索引；遇到非空文档表或冲突结构会报错退出。已有文档的归属需要单独确认。本轮没有操作业务数据库。
