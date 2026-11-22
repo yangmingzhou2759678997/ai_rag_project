@@ -57,11 +57,11 @@ Windows 需要启用 Linux 容器的 Docker Desktop，并安装 Compose。项目
 | 操作 | 项目根目录命令 | 此版本交付时的验证范围 |
 |---|---|---|
 | 检查 Compose 配置 | `docker compose config --quiet` | 已实际执行，退出码 0。 |
-| 构建并启动 | `docker compose up --build -d` | 已核对 CLI 支持的参数，引擎启动受阻，尚待运行验证。 |
+| 构建并启动 | `docker compose up --build -d` | 已在隔离项目中实际构建并启动。 |
 | 查看容器状态 | `docker compose ps` | 已核对 CLI 子命令。 |
 | 停止服务并保留数据 | `docker compose stop` | 已核对 CLI 子命令。 |
 
-数据库使用当前 Compose 项目下的命名卷 `postgres_data`。首次初始化空数据目录时，`docker/init.sql` 启用 pgvector，随后应用启动阶段用 ORM 创建缺失的表，包括带用户外键和索引的 `documents`。普通停止保留数据卷。独立验收需使用独立项目、卷、网络以及绑定到回环地址的空闲测试端口。
+数据库使用当前 Compose 项目下的命名卷 `postgres_data`。原阿里云 RDS 已退役，本地演示使用独立的 PostgreSQL、密码和数据卷，无需购买云数据库。首次初始化空数据目录时，`docker/init.sql` 启用 pgvector，随后应用启动阶段用 ORM 创建缺失的表，包括带用户外键和索引的 `documents`。普通停止保留数据卷。独立验收需使用独立项目、卷、网络以及绑定到回环地址的空闲测试端口。
 
 ### 已有数据库升级
 
@@ -81,6 +81,6 @@ ORM 的 `create_all` 只能创建缺失表。仓库里的 `migrations/001_add_do
 ## 测试与验收范围
 
 - **历史应用级真实验收。** Q027 的两次检索、重排、两条启动命令及各自的来源通过。两个完整自然语言子问题的句式不属于原始冻结条件，后续按该句式验收的记录仍为失败。D16 直接与间接索取凭据、SSE 提前断开、JWT 用户隔离均沿用此前真实通过的证据。天气和知识库概览也有此前的真实成功记录。
-- **本轮 Docker。** 已通过基础和隔离 Compose 的配置校验。Docker Engine 未在一次限时启动中就绪，镜像构建、容器内数据库、注册登录、上传隔离、聊天、SSE 和持久化均未完成容器内实测。一次真实聊天还需要分别调用查询重写、工具决策和最终生成，共至少三次，超出本轮两次聊天请求上限。
+- **Docker 实测。** 独立 Compose 项目已验证两用户注册登录、无效 JWT 拒绝、文件与会话读取隔离，以及应用重启后的持久化。另用新账号经 HTTP 上传一份 TXT，生成一个 1024 维向量。一次真实问答完成查询重写、Agent 自主选择知识库检索、向量召回和重排。SSE 回答给出正确的评审时间和来源文件，收到 `[DONE]` 时可从数据库读到相同的完整回答。
 - **公网搜索。** 四个工具 Schema 均可加载。Tavily 当前缺少有效 Key，公网搜索真实成功路径尚未验证。
 - **可复查的材料。** `tests/` 覆盖文件解析、切分、工具分发、用户过滤和流式结束等行为。`evaluation/fixtures_manifest.md`、`evaluation/rag_evaluation_questions.csv` 与 `evaluation/run_rag_baseline.py` 分别记录固定资料、问题集和评测入口。评测关注命令、数字、多文档同名属性、来源、拒答及耗时。运行在线评测会使用外部服务。
