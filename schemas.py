@@ -1,5 +1,4 @@
 from pydantic import BaseModel, Field, ConfigDict
-from typing import Optional
 
 
 # ==========================================
@@ -28,7 +27,6 @@ class Token(BaseModel):
 class ChatRequest(BaseModel):
     query: str = Field(..., description="用户发出的提问内容")
     session_id: str = Field(..., description="当前对话窗口的唯一会话标识 (UUID)")
-    temperature: Optional[float] = Field(0.7, ge=0.0, le=1.0, description="模型回复的随机性")
 
 
 class ChatResponse(BaseModel):

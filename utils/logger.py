@@ -13,8 +13,6 @@ LOG_DIR.mkdir(exist_ok=True)
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
 # ====================== 日志格式定义 ======================
-# 🚨 降级改造：去掉了超纲的动态 request_id 补丁机制。
-# 现在的格式干净清爽，完全符合初级开发者使用 loguru 的习惯。
 CONSOLE_FORMAT = (
     "<green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green> | "
     "<lvl>{level: <8}</lvl> | "
@@ -61,7 +59,7 @@ def setup_logging():
         LOG_DIR / "app_{time:YYYY-MM-DD}.log",
         level="INFO",
         format=FILE_FORMAT,
-        rotation="00:00",  # 🚨 修复点：将 "midnight" 改为 "00:00"
+        rotation="00:00",
         retention="30 days",
         enqueue=True,
     )
@@ -71,7 +69,7 @@ def setup_logging():
         LOG_DIR / "error_{time:YYYY-MM-DD}.log",
         level="ERROR",
         format=FILE_FORMAT,
-        rotation="00:00",  # 🚨 修复点：将 "midnight" 改为 "00:00"
+        rotation="00:00",
         retention="90 days",
         enqueue=True,
     )

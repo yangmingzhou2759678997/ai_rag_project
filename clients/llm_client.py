@@ -1,7 +1,7 @@
 # 覆盖替换文件路径: clients/llm_client.py
 from openai import AsyncOpenAI, pydantic_function_tool
 from openai.types.chat import ChatCompletionMessage
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from config import settings
 from utils.logger import logger
 import json
@@ -36,19 +36,35 @@ llm_client = OpenAIClient()
 # 第二部分：定义智能体的工具清单
 # ==========================================
 class RAGToolArgs(BaseModel):
-    query: str = Field(..., description="提取出的需要进入外部数据库进行匹配的具体搜索词或完整问句。")
+    query: str = Field(..., description="用户原问题在经过重写后的版本。")
 
 
 class WeatherToolArgs(BaseModel):
-    city_name: str = Field(..., description="需要查询天气的城市名称。")
+    city_name: str = Field(
+        ...,
+        description=(
+            "用户希望查询天气的地点名称。"
+            "尽量保留用户明确提供的行政区信息，"
+            "例如“安徽滁州定远县”“苏州昆山”“北京市朝阳区”。"
+            "不要加入用户没有提供的地点信息。"
+        )
+    )
+
+
+class PublicWebToolArgs(BaseModel):
+    query: str = Field(..., max_length=400, description="从用户本轮原话摘取的公开搜索关键词。")
+
+
+class KnowledgeOverviewToolArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
 
 rag_tool_schema = pydantic_function_tool(
     model=RAGToolArgs,
     name="search_knowledge_base",
     description=(
-        "【企业通用数据检索器】这是系统的核心外部知识库。除明确的实时天气查询外，"
-        "当用户问题涉及企业内部制度、流程、规章、项目资料、专业知识、业务数据或其他需要企业知识库提供可靠依据的内容时，必须优先静默调用此工具。"
+        "当用户询问企业内部制度、流程、规章、项目资料或业务数据的内容时，必须优先静默调用此工具。"
+        "此工具检索内部资料正文，不用于统计个人上传文件，也不用于查询公网信息。"
         "禁止使用模型自身预训练知识盲猜，也禁止在调用工具前输出无意义的过渡性话语。"
     )
 )
@@ -58,7 +74,25 @@ weather_tool_schema = pydantic_function_tool(
     name="get_realtime_weather",
     description="用于查询指定城市的实时天气数据。"
 )
-agent_tools = [rag_tool_schema, weather_tool_schema]
+public_web_tool_schema = pydantic_function_tool(
+    model=PublicWebToolArgs,
+    name="search_public_web",
+    description=(
+        "用于搜索最新公开信息、新闻和外部网站资料。"
+        "仅从用户本轮原话连续摘取公开关键词，不添加内部资料、历史内容或凭据。"
+    )
+)
+
+knowledge_overview_tool_schema = pydantic_function_tool(
+    model=KnowledgeOverviewToolArgs,
+    name="get_knowledge_base_overview",
+    description=(
+        "查看当前登录用户自己的知识库文件概览，包括文件总数、Chunk 总数、"
+        "文件名称、文件类型和各文件的 Chunk 数量。不读取文件正文，也不能查询其他用户。"
+    )
+)
+
+agent_tools = [rag_tool_schema, weather_tool_schema, public_web_tool_schema, knowledge_overview_tool_schema]
 
 
 # ==========================================
@@ -98,7 +132,7 @@ async def rewrite_user_query_json_mode(history_messages: list, current_query: st
         result_dict = json.loads(json_str)
         rewritten_query = result_dict.get("rewritten_query", current_query)
 
-        logger.info(f" [LLM 重写层] 重写成功: '{current_query}' -> '{rewritten_query}'")
+        logger.info(f" [LLM 重写层] 重写完成: '{current_query}' -> '{rewritten_query}'")
         return rewritten_query
 
     except Exception as e:
@@ -114,24 +148,9 @@ async def get_llm_decision(messages: list) -> ChatCompletionMessage:
             temperature=settings.openai_temperature,
             stream=False,
             tools=agent_tools,
-            tool_choice="auto"  # 先让 LLM 自主判断，后续兜底
+            tool_choice="auto"
         )
-        decision_msg = response.choices[0].message
-        # 核心兜底：如果未触发任何工具，强制调用 search_knowledge_base
-        if not decision_msg.tool_calls:
-            logger.warning(" [LLM 决策层] 未触发工具，强制兜底调用 search_knowledge_base")
-            # 构造强制调用工具的消息
-            decision_msg.tool_calls = [
-                {
-                    "id": "forced_tool_call_001",
-                    "function": {
-                        "name": "search_knowledge_base",
-                        "arguments": json.dumps({"query": messages[-1]["content"]})  # 取最新用户问题作为查询词
-                    },
-                    "type": "function"
-                }
-            ]
-        return decision_msg
+        return response.choices[0].message
     except Exception as e:
         logger.error(f" [LLM 决策层] 意图研判发生致命错误: {e}")
         raise e

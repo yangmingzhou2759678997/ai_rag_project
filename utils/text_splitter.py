@@ -1,46 +1,93 @@
 import re
+
 from utils.logger import logger
 
 
 def split_text(text: str, chunk_size: int = 350, chunk_overlap: int = 50) -> list[str]:
-    """语义切分器：优先按段落切，段落太长再按字数切"""
+    """优先按自然段落切分，超长段落再按固定长度切分。"""
     if not text or not text.strip():
         return []
 
-    # 第一步：按自然段落（双换行符）粗切
-    paragraphs = re.split(r'\n\s*\n', text)
+    if chunk_size <= 0:
+        raise ValueError("chunk_size 必须大于 0")
+
+    if chunk_overlap < 0 or chunk_overlap >= chunk_size:
+        raise ValueError("chunk_overlap 必须大于等于 0，并且小于 chunk_size")
+
+    # 先按照自然段落切分。
+    paragraphs = re.split(r"\n\s*\n", text)
+
     chunks = []
     current_chunk = ""
 
     for para in paragraphs:
-        para = re.sub(r'\s+', ' ', para).strip()  # 清洗多余空格
+        # 清理段落内部多余空白。
+        para = re.sub(r"\s+", " ", para).strip()
+
         if not para:
             continue
-        # 新增：单独处理单段就超长的文本                             #防止para过长超过chunk_size
+
+        # 如果单个段落本身已经超过 chunk_size，
+        # 必须先保存前面已经积累的内容，保证原文顺序不会被打乱。
         if len(para) > chunk_size:
-            # 本段落本身超上限，固定按字符切分，每块≤chunk_size，带重叠
+            if current_chunk:
+                chunks.append(current_chunk.strip())
+                current_chunk = ""
+
             start = 0
+            step = chunk_size - chunk_overlap
+
             while start < len(para):
                 end = start + chunk_size
-                sub_chunk = para[start:end]
-                chunks.append(sub_chunk.strip())
-                # 向前重叠50字符
-                start = end - chunk_overlap
+                sub_chunk = para[start:end].strip()
+
+                if sub_chunk:
+                    chunks.append(sub_chunk)
+
+                # 已经切到段落末尾，不需要继续计算下一块。
+                if end >= len(para):
+                    break
+
+                start += step
+
             continue
 
-        # 如果当前块加上新段落还没超标，就拼在一起
-        if len(current_chunk) + len(para) <= chunk_size:
-            current_chunk += para + "\n"
-        else:
-            # 如果超标了，先把现有的块存起来
-            if current_chunk:            #务必在存储文本前加入防空判断,防止后续存入空白文块白占存储,影响检索
-                chunks.append(current_chunk.strip())
-            # 开启新块，并加上重叠内容（Overlap）防断层
-            overlap_text = current_chunk[-chunk_overlap:] if len(current_chunk) > chunk_overlap else current_chunk
-            current_chunk = overlap_text + para + "\n"
+        # 当前块还是空的，直接用当前段落开始一个新块。
+        if not current_chunk:
+            current_chunk = para
+            continue
 
-    if current_chunk:       #段落循环到最后,处理最后一个还没装满的文本小块
+        # 尝试把当前段落加入已有块。
+        candidate = current_chunk + "\n" + para
+
+        # 没超过 chunk_size，可以继续合并。
+        if len(candidate) <= chunk_size:
+            current_chunk = candidate
+            continue
+
+        # 超过上限，先保存已经完成的当前块。
         chunks.append(current_chunk.strip())
 
-    logger.info(f"✂️ 语义切分完毕：共切出 {len(chunks)} 块高质量片段。")
+        # 新块尽量保留上一块末尾的一部分内容作为 overlap。
+        # 同时保证加入 overlap 以后，新块仍然不会超过 chunk_size。
+        overlap_text = ""
+
+        if chunk_overlap > 0:
+            available_overlap = chunk_size - len(para) - 1
+
+            if available_overlap > 0:
+                overlap_length = min(chunk_overlap, available_overlap)
+                overlap_text = current_chunk[-overlap_length:].strip()
+
+        if overlap_text:
+            current_chunk = overlap_text + "\n" + para
+        else:
+            current_chunk = para
+
+    # 保存最后一个还没有写入 chunks 的块。
+    if current_chunk:
+        chunks.append(current_chunk.strip())
+
+    logger.info(f" 语义切分完毕：共切出 {len(chunks)} 块高质量片段。")
+
     return chunks

@@ -4,7 +4,7 @@ from typing import List, Optional
 
 from sqlalchemy.dialects.postgresql import JSONB
 
-from sqlalchemy import String, Text, DateTime, ForeignKey
+from sqlalchemy import String, Text, DateTime, ForeignKey, Integer
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from pgvector.sqlalchemy import Vector
 
@@ -36,6 +36,7 @@ class User(Base):
 class Document (Base):
     __tablename__ = "documents"
     id:Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     embedding: Mapped[Vector] = mapped_column(Vector(1024), nullable=False)
     metadata_info: Mapped[dict|None] = mapped_column(JSONB, nullable=True)

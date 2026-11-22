@@ -35,7 +35,7 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     try:
         plain_bytes = plain_password.encode('utf-8')
         hashed_bytes = hashed_password.encode('utf-8')
-        # bcrypt.checkpw 会自动处理“盐”的匹配，非常安全
+        # bcrypt.checkpw 自动处理“盐”的匹配
         return bcrypt.checkpw(plain_bytes, hashed_bytes)
     except Exception as e:
         logger.error(f"密码校验过程中发生异常: {e}")
@@ -48,7 +48,7 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
     """
     to_encode = data.copy()
 
-    # 确定过期时间 (如果没有特别指定，就用 config 里的默认时间)
+    # 确定过期时间
     if expires_delta:
         expire = datetime.now(timezone.utc) + expires_delta
     else:

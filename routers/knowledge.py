@@ -37,6 +37,10 @@ async def upload_knowledge_file(
         )
 
     try:
+        # 先保存可信 ID，再结束认证查询的只读事务，避免等待向量化时占用连接。
+        user_id = current_user.id
+        await db.rollback()
+
         # 第一步：读取上传文件的二进制内容
         file_content = await file.read()
 
@@ -44,11 +48,12 @@ async def upload_knowledge_file(
         result = await knowledge_service.save_knowledge_file(
             db=db,
             file_name=file.filename,
-            file_content=file_content
+            file_content=file_content,
+            user_id=user_id
         )
 
         logger.info(
-            f" [知识库路由] 用户 {current_user.id} "
+            f" [知识库路由] 用户 {user_id} "
             f"上传文件成功：{file.filename}"
         )
 
@@ -65,8 +70,8 @@ async def upload_knowledge_file(
         )
     except Exception as e:
         logger.error(
-            f" [知识库路由] 文件上传失败：{e}",
-            exc_info=True
+            " [知识库路由] 文件上传失败：{}",
+            type(e).__name__
         )
         raise HTTPException(
             status_code=500,
@@ -84,7 +89,7 @@ async def get_knowledge_documents(
     current_user=Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    document_list = await knowledge_service.get_knowledge_file_list(db)
+    document_list = await knowledge_service.get_knowledge_file_list(db, user_id=current_user.id)
 
     logger.info(
         f" [知识库路由] 用户 {current_user.id} "
@@ -111,7 +116,8 @@ async def delete_knowledge_document(
 ):
     deleted_count = await knowledge_service.delete_knowledge_file(
         db=db,
-        file_name=file_name
+        file_name=file_name,
+        user_id=current_user.id
     )
 
     if deleted_count == 0:

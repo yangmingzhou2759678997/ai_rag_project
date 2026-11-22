@@ -1137,8 +1137,7 @@
                     },
                     body: JSON.stringify({
                         query: query,
-                        session_id: state.currentSessionId,
-                        temperature: 0.1
+                        session_id: state.currentSessionId
                     }),
                     signal: state.abortController.signal
                 });
@@ -1148,55 +1147,69 @@
                     throw new Error(`请求失败 (${res.status}): ${errText}`);
                 }
 
-                // 处理流式响应
+                // 按完整 SSE 事件解析；没有 DONE 的 EOF 不是成功。
                 const reader = res.body.getReader();
                 const decoder = new TextDecoder("utf-8");
                 let buffer = "";
-
-                while (true) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-
-                    buffer += decoder.decode(value, { stream: true });
-                    
-                    // 按行解析SSE
-                    const lines = buffer.split("\n");
-                    buffer = lines.pop(); // 保留不完整的行
-
-                    for (const line of lines) {
-                        if (!line.startsWith("data: ")) continue;
-                        const dataStr = line.slice(6).trim();
-                        
-                        if (dataStr === "[DONE]") {
-                            // 流结束
+                let streamCompleted = false;
+                try {
+                    while (!streamCompleted) {
+                        const { done, value } = await reader.read();
+                        if (done) {
+                            buffer += decoder.decode();
                             break;
                         }
 
-                        try {
-                            const data = JSON.parse(dataStr);
+                        buffer += decoder.decode(value, { stream: true });
+                        buffer = buffer.replace(/\r\n/g, "\n");
+                        let boundary;
+                        while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+                            const eventBlock = buffer.slice(0, boundary);
+                            buffer = buffer.slice(boundary + 2);
+                            const dataStr = eventBlock.split("\n")
+                                .filter(line => line.startsWith("data:"))
+                                .map(line => line.slice(5).trimStart())
+                                .join("\n");
+                            if (!dataStr) continue;
+                            if (dataStr === "[DONE]") {
+                                streamCompleted = true;
+                                break;
+                            }
+
+                            let data;
+                            try {
+                                data = JSON.parse(dataStr);
+                            } catch (e) {
+                                throw new Error("服务器返回了无法解析的流式数据");
+                            }
+                            if (data.error) throw new Error(data.error);
                             if (data.content) {
                                 fullContent += data.content;
                                 updateStreamingMessage(aiContentEl, fullContent);
                             }
-                        } catch (e) {
-                            // 解析失败跳过
-                            continue;
                         }
                     }
+                } finally {
+                    // 后端已经先提交回答再发送 DONE，此时可以安全结束读取。
+                    if (streamCompleted) {
+                        try { await reader.cancel(); } catch (e) { /* 回复已完成，清理错误不影响结果 */ }
+                    }
+                    reader.releaseLock();
                 }
 
-                // 流结束，最终渲染Markdown
+                if (!streamCompleted) {
+                    throw new Error("连接提前结束，未收到完成标记 [DONE]");
+                }
                 finishStreamingMessage(aiContentEl, fullContent);
                 state.messages.push({ role: "assistant", content: fullContent });
 
             } catch (e) {
-                if (e.name === "AbortError") {
-                    fullContent += "\n\n[已中止生成]";
-                } else {
-                    fullContent = `❌ 出错了：${e.message}`;
-                }
-                finishStreamingMessage(aiContentEl, fullContent);
-                state.messages.push({ role: "assistant", content: fullContent });
+                const reason = e.name === "AbortError"
+                    ? "已中止生成，以下内容未确认为完整回答"
+                    : `回答未完成：${e.message}`;
+                const displayed = fullContent ? `${fullContent}\n\n[${reason}]` : `[${reason}]`;
+                finishStreamingMessage(aiContentEl, displayed);
+                // 不把失败或中断内容放入正式消息列表，避免冒充已保存的回答。
             } finally {
                 // 恢复状态
                 state.isStreaming = false;

@@ -1,8 +1,9 @@
 # 文件路径: services/knowledge_service.py
 import os
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from config import settings
 from models import Document
@@ -12,31 +13,35 @@ from utils.logger import logger
 from utils.text_splitter import split_text
 
 
+async def _lock_knowledge_file(db: AsyncSession, user_id: int, file_name: str):
+    """同一用户的同名文件操作串行执行，提交或回滚时释放锁。"""
+    await db.execute(
+        text("SELECT pg_advisory_xact_lock(:user_id, hashtext(:file_name))"),
+        {"user_id": user_id, "file_name": file_name},
+    )
+
+
 # ==========================================
 # 功能 1：查找同名文件对应的旧知识片段
 # ==========================================
-async def get_same_file_documents(db: AsyncSession, file_name: str):
-    """查询documents表，找出来源文件名相同的全部片段。"""
-    stmt = select(Document)
+async def get_same_file_documents(db: AsyncSession, file_name: str, user_id: int):
+    """按用户及规范文件名查找片段，只加载删除所需主键。"""
+    stmt = (
+        select(Document)
+        .options(load_only(Document.id, raiseload=True))
+        .where(
+            Document.user_id == user_id,
+            Document.metadata_info["source"].astext == file_name,
+        )
+    )
     result = await db.execute(stmt)
-    all_documents = result.scalars().all()
-    same_file_documents = []
-
-    for document in all_documents:
-        metadata = document.metadata_info or {}
-        source = metadata.get("source", "")
-        source_file_name = os.path.basename(source)
-
-        if source_file_name == file_name:
-            same_file_documents.append(document)
-
-    return same_file_documents
+    return result.scalars().all()
 
 
 # ==========================================
 # 功能 2：上传文件并写入向量数据库
 # ==========================================
-async def save_knowledge_file(db: AsyncSession, file_name: str, file_content: bytes):
+async def save_knowledge_file(db: AsyncSession, file_name: str, file_content: bytes, user_id: int):
     """完成文本提取、通用切分、向量化和数据库写入。"""
     safe_file_name = os.path.basename(file_name)
     file_extension = os.path.splitext(safe_file_name)[1].lower().replace(".", "")
@@ -67,25 +72,29 @@ async def save_knowledge_file(db: AsyncSession, file_name: str, file_content: by
         raise ValueError("文件切分后没有生成有效文本片段")
 
     try:
-        # 第五步：删除同名文件的旧片段，避免重复入库
-        old_documents = await get_same_file_documents(db, safe_file_name)
+        # 第五步：先完成全部向量化，避免等待外部服务时持锁
+        embedding_vectors = []
+        for index, chunk in enumerate(text_chunks):
+            logger.info(f" [知识库服务] 正在处理文件 {safe_file_name} | 片段 {index + 1}/{len(text_chunks)}")
+            embedding_vectors.append(await get_text_embedding(chunk))
 
+        # 第六步：锁内重新查询，READ COMMITTED 下可见上一个持锁者的提交
+        await _lock_knowledge_file(db, user_id, safe_file_name)
+        old_documents = await get_same_file_documents(db, safe_file_name, user_id=user_id)
         for old_document in old_documents:
             await db.delete(old_document)
 
-        # 第六步：逐个片段生成向量并写入数据库
-        for index, chunk in enumerate(text_chunks):
-            logger.info(f" [知识库服务] 正在处理文件 {safe_file_name} | 片段 {index + 1}/{len(text_chunks)}")
-            embedding_vector = await get_text_embedding(chunk)
+        # 第七步：写入当前用户的完整新版本
+        for index, (chunk, embedding_vector) in enumerate(zip(text_chunks, embedding_vectors)):
             metadata_info = {
                 "source": safe_file_name,
                 "file_type": file_extension,
                 "chunk_index": index
             }
-            new_document = Document(content=chunk, embedding=embedding_vector, metadata_info=metadata_info)
+            new_document = Document(user_id=user_id, content=chunk, embedding=embedding_vector, metadata_info=metadata_info)
             db.add(new_document)
 
-        # 第七步：全部成功后统一提交事务
+        # 第八步：统一提交并释放事务锁
         await db.commit()
         logger.info(f" [知识库服务] 文件 {safe_file_name} 写入完成，共 {len(text_chunks)} 个片段")
 
@@ -96,22 +105,22 @@ async def save_knowledge_file(db: AsyncSession, file_name: str, file_content: by
         }
     except Exception as error:
         await db.rollback()
-        logger.error(f" [知识库服务] 文件写入失败：{error}", exc_info=True)
+        logger.error(" [知识库服务] 文件写入失败：{}", type(error).__name__)
         raise
 
 
 # ==========================================
 # 功能 3：查看知识库文件列表
 # ==========================================
-async def get_knowledge_file_list(db: AsyncSession):
-    """根据metadata_info统计当前知识库中的文件和片段数量。"""
-    stmt = select(Document)
+async def get_knowledge_file_list(db: AsyncSession, user_id: int):
+    """根据metadata_info统计当前用户的文件和片段数量。"""
+    stmt = select(Document.metadata_info).where(Document.user_id == user_id)
     result = await db.execute(stmt)
-    all_documents = result.scalars().all()
+    all_metadata = result.scalars().all()
     file_dict = {}
 
-    for document in all_documents:
-        metadata = document.metadata_info or {}
+    for metadata_info in all_metadata:
+        metadata = metadata_info or {}
         source = metadata.get("source", "未知来源")
         file_name = os.path.basename(source)
         file_type = metadata.get("file_type", "txt")
@@ -131,12 +140,13 @@ async def get_knowledge_file_list(db: AsyncSession):
 # ==========================================
 # 功能 4：删除指定知识库文件
 # ==========================================
-async def delete_knowledge_file(db: AsyncSession, file_name: str):
+async def delete_knowledge_file(db: AsyncSession, file_name: str, user_id: int):
     """根据文件名删除该文件对应的全部知识片段。"""
     safe_file_name = os.path.basename(file_name)
 
     try:
-        same_file_documents = await get_same_file_documents(db, safe_file_name)
+        await _lock_knowledge_file(db, user_id, safe_file_name)
+        same_file_documents = await get_same_file_documents(db, safe_file_name, user_id=user_id)
 
         for document in same_file_documents:
             await db.delete(document)
@@ -146,5 +156,5 @@ async def delete_knowledge_file(db: AsyncSession, file_name: str):
         return len(same_file_documents)
     except Exception as error:
         await db.rollback()
-        logger.error(f" [知识库服务] 删除文件失败：{error}", exc_info=True)
+        logger.error(" [知识库服务] 删除文件失败：{}", type(error).__name__)
         raise

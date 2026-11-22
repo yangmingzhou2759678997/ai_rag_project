@@ -1,6 +1,7 @@
 # 文件路径: tools/rag_tool.py
 import os
 import httpx
+import anyio
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,7 +24,26 @@ async def get_text_embedding(text: str) -> list[float]:
         raise e
 
 
-async def search_knowledge_base(db: AsyncSession, query: str) -> str:
+def build_rerank_documents(recall_items: list[dict]) -> list[str]:
+    """为短 Markdown 片段补充同文件首块的一级标题，仅用于精排。"""
+    titles = {}
+    for item in recall_items:
+        if item["chunk_index"] == 0 and item["source"].lower().endswith(".md"):
+            first_line = item["content"].partition("\n")[0].strip()
+            if first_line.startswith("# "):
+                titles[item["source"]] = first_line
+
+    documents = []
+    for item in recall_items:
+        content = item["content"]
+        title = titles.get(item["source"])
+        if title and item["chunk_index"] != 0 and len(title) + 1 + len(content) <= 350:
+            content = f"{title}\n{content}"
+        documents.append(content[:350])
+    return documents
+
+
+async def search_knowledge_base(db: AsyncSession, query: str, user_id: int) -> str:
     """
     RAG检索工具：
     问题向量化 -> 向量粗排 -> Reranker精排 -> 返回正文和来源文件
@@ -41,12 +61,21 @@ async def search_knowledge_base(db: AsyncSession, query: str) -> str:
         # ==========================================
         stmt = (
             select(Document.content, Document.metadata_info)
+            .where(Document.user_id == user_id)
             .order_by(Document.embedding.cosine_distance(query_vector))
             .limit(settings.recall_top_k)
         )
 
-        result = await db.execute(stmt)
-        recall_rows = result.all()
+        try:
+            result = await db.execute(stmt)
+            recall_rows = list(result.all())
+        except BaseException:
+            # 正常查询失败或取消时，都先清理当前只读事务。
+            with anyio.CancelScope(shield=True):
+                await db.rollback()
+            raise
+        # 重排期间只使用已取出的字段，不占用数据库连接。
+        await db.rollback()
 
         if not recall_rows:
             return "未找到相关内部资料。"
@@ -73,7 +102,7 @@ async def search_knowledge_base(db: AsyncSession, query: str) -> str:
         # 3. Reranker精排
         # ==========================================
         try:
-            safe_chunks = [item["content"][:350] for item in recall_items]
+            safe_chunks = build_rerank_documents(recall_items)
             safe_query = query[:100]
 
             async with httpx.AsyncClient() as client:
@@ -205,5 +234,7 @@ async def search_knowledge_base(db: AsyncSession, query: str) -> str:
             return "\n\n".join(fallback_chunks)
 
     except Exception as e:
-        logger.error(f" [RAG工具] 检索发生严重级崩溃：{e}", exc_info=True)
+        logger.error(" [RAG工具] 检索失败：{}", type(e).__name__)
+        if db.in_transaction():
+            await db.rollback()
         return "内部知识库检索系统发生异常，暂无法提供资料。"

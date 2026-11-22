@@ -1,66 +1,277 @@
+# 文件路径：tools/weather_tool.py
+
 import httpx
-from utils.logger import logger
+
 from config import settings
+from utils.logger import logger
 
 
-# ==========================================
-# 外部技能：获取实时天气
-# ==========================================
 async def get_realtime_weather(city_name: str) -> str:
     """
-    智能体外部工具：查天气
-    作用：大模型本身无法知道“今天”的天气，通过这个工具，向外部气象服务器发请求获取实时数据。
+    查询实时天气：
 
-    :param city_name: 城市名称，比如 "苏州"、"Shanghai" (大模型会自动从用户话语中提取)
-    :return: 拼装好的大白话天气信息，直接喂给大模型做参考
+    用户提供的地点名称
+    -> 高德地理编码
+    -> 获取行政区 adcode
+    -> 高德实时天气
+    -> 返回天气结果
     """
-    logger.info(f" [Weather Tool] 大模型正在调用天气技能，查询城市: {city_name}")
 
-    # 1. 确定我们要请求的 API 地址
-    # wttr.in 是一个极客常用的免费天气 API，?format=j1 表示让它返回 JSON 格式数据
-    url = f"https://wttr.in/{city_name}?format=j1"
+    city_name = city_name.strip()
+
+    logger.info(
+        f" [Weather Tool] 开始查询实时天气，地点: {city_name}"
+    )
 
     try:
-        # 2.  核心异步网络请求 (面试常考点)
-        # 使用 httpx.AsyncClient 代替传统的 requests，确保在等天气返回的这几百毫秒内，
-        # 我们的 FastAPI 服务器还可以去处理其他用户的聊天请求，绝对不阻塞主线程！
-        # timeout=5.0 表示如果外部服务器 5 秒不理我，就直接报错，防止系统被拖死。
         async with httpx.AsyncClient(
-                timeout=settings.weather_api_timeout
+            timeout=settings.weather_api_timeout
         ) as client:
-            response = await client.get(url)
 
-            # 3. 检查 HTTP 状态码，如果不是 200 (成功)，则抛出异常跳入 except 块
-            response.raise_for_status()
-
-            # 4. 将返回的二进制/文本数据，解析成 Python 的字典 (JSON)
-            data = response.json()
-
-            # 5. 从极其复杂的 JSON 嵌套里，像剥洋葱一样提取我们需要的数据
-            current_temp = data['current_condition'][0]['temp_C']  # 当前温度(摄氏度)
-            feels_like = data['current_condition'][0]['FeelsLikeC']  # 体感温度
-            humidity = data['current_condition'][0]['humidity']  # 湿度
-            weather_desc = data['current_condition'][0]['lang_zh'][0]['value'] if 'lang_zh' in \
-                                                                                  data['current_condition'][0] else \
-            data['current_condition'][0]['weatherDesc'][0]['value']
-
-            # 6.  极其重要的数据翻译 (Tool 的灵魂)
-            # 大模型不喜欢看 {"temp": 25, "desc": "Sunny"} 这样的字典。
-            # 我们必须用大白话把它拼起来，这样大模型阅读参考资料时才不会“脑雾”。
-            weather_report = (
-                f"【实时天气情报】城市：{city_name}，"
-                f"当前天气情况：{weather_desc}，"
-                f"实际温度：{current_temp}℃，体感温度：{feels_like}℃，"
-                f"空气湿度：{humidity}%。"
+            # ==========================================
+            # 1. 地点名称 -> 高德行政区 adcode
+            # ==========================================
+            geocode_response = await client.get(
+                "https://restapi.amap.com/v3/geocode/geo",
+                params={
+                    "address": city_name,
+                    "key": settings.amap_web_key,
+                    "output": "JSON",
+                },
             )
 
-            logger.info(f" [Weather Tool] 成功获取天气数据: {weather_report}")
-            return weather_report
+            geocode_response.raise_for_status()
+
+            geocode_data = geocode_response.json()
+
+            # 高德接口本身返回失败
+            if geocode_data.get("status") != "1":
+                error_info = geocode_data.get(
+                    "info",
+                    "未知错误"
+                )
+
+                logger.warning(
+                    f" [Weather Tool] "
+                    f"高德地理编码请求失败: {error_info}"
+                )
+
+                return (
+                    "抱歉，地点解析服务暂时不可用，"
+                    "请稍后再试。"
+                )
+
+            geocodes = geocode_data.get(
+                "geocodes",
+                []
+            )
+
+            # 请求成功，但是没有找到对应地点
+            if not geocodes:
+                logger.warning(
+                    f" [Weather Tool] "
+                    f"没有找到地点: {city_name}"
+                )
+
+                return (
+                    f"抱歉，没有找到“{city_name}”"
+                    f"对应的地理位置。"
+                )
+
+            location = geocodes[0]
+
+            adcode = location.get(
+                "adcode"
+            )
+
+            province = location.get(
+                "province",
+                ""
+            )
+
+            city = location.get(
+                "city",
+                ""
+            )
+
+            district = location.get(
+                "district",
+                ""
+            )
+
+            # 高德部分空字段可能不是字符串，
+            # 所以这里只保留真正的字符串。
+            if not isinstance(province, str):
+                province = ""
+
+            if not isinstance(city, str):
+                city = ""
+
+            if not isinstance(district, str):
+                district = ""
+
+            if not adcode:
+                logger.warning(
+                    f" [Weather Tool] "
+                    f"地点没有返回 adcode: {city_name}"
+                )
+
+                return (
+                    f"抱歉，没有获取到“{city_name}”"
+                    f"对应的行政区编码。"
+                )
+
+            resolved_location = (
+                f"{province}{city}{district}"
+            )
+
+            if not resolved_location:
+                resolved_location = city_name
+
+            logger.info(
+                f" [Weather Tool] 地点解析成功 | "
+                f"原始地点: {city_name} | "
+                f"解析地点: {resolved_location} | "
+                f"adcode: {adcode}"
+            )
+
+            # ==========================================
+            # 2. adcode -> 高德实时天气
+            # ==========================================
+            weather_response = await client.get(
+                "https://restapi.amap.com/v3/weather/weatherInfo",
+                params={
+                    "city": adcode,
+                    "key": settings.amap_web_key,
+                    "extensions": "base",
+                    "output": "JSON",
+                },
+            )
+
+            weather_response.raise_for_status()
+
+            weather_data = weather_response.json()
+
+            if weather_data.get("status") != "1":
+                error_info = weather_data.get(
+                    "info",
+                    "未知错误"
+                )
+
+                logger.warning(
+                    f" [Weather Tool] "
+                    f"高德天气查询失败: {error_info}"
+                )
+
+                return (
+                    "抱歉，天气服务暂时不可用，"
+                    "请稍后再试。"
+                )
+
+            weather_list = weather_data.get(
+                "lives",
+                []
+            )
+
+            if not weather_list:
+                logger.warning(
+                    f" [Weather Tool] "
+                    f"没有获取到实时天气: "
+                    f"{resolved_location}"
+                )
+
+                return (
+                    f"抱歉，暂时没有获取到"
+                    f"{resolved_location}的实时天气。"
+                )
+
+            weather = weather_list[0]
+
+            weather_province = weather.get(
+                "province",
+                ""
+            )
+
+            weather_city = weather.get(
+                "city",
+                resolved_location
+            )
+
+            weather_text = weather.get(
+                "weather",
+                "未知"
+            )
+
+            temperature = weather.get(
+                "temperature",
+                "未知"
+            )
+
+            humidity = weather.get(
+                "humidity",
+                "未知"
+            )
+
+            wind_direction = weather.get(
+                "winddirection",
+                "未知"
+            )
+
+            wind_power = weather.get(
+                "windpower",
+                "未知"
+            )
+
+            report_time = weather.get(
+                "reporttime",
+                "未知"
+            )
+
+            # ==========================================
+            # 3. 整理工具返回结果
+            # ==========================================
+            display_location = (
+                f"{weather_province}{weather_city}"
+            )
+
+            weather_result = (
+                f"【实时天气情报】"
+                f"地点：{display_location}；"
+                f"天气：{weather_text}；"
+                f"温度：{temperature}℃；"
+                f"空气湿度：{humidity}%；"
+                f"风向：{wind_direction}风；"
+                f"风力：{wind_power}级；"
+                f"数据发布时间：{report_time}。"
+            )
+
+            logger.info(
+                f" [Weather Tool] "
+                f"成功获取天气数据: "
+                f"{weather_result}"
+            )
+
+            return weather_result
 
     except httpx.TimeoutException:
-        logger.warning(f" [Weather Tool] 请求天气 API 超时 (城市: {city_name})。")
-        return f"抱歉，查询 {city_name} 天气的服务超时了，请稍后再试。"
+        logger.warning(
+            f" [Weather Tool] "
+            f"天气服务请求超时 | "
+            f"地点: {city_name}"
+        )
+
+        return (
+            f"抱歉，查询 {city_name} 天气时服务超时，"
+            f"请稍后再试。"
+        )
 
     except Exception as e:
-        logger.error(f" [Weather Tool] 获取天气失败: {e}")
-        return "外部天气服务暂时不可用，请告知用户系统网络异常。"
+        logger.opt(exception=True).error(
+            " [Weather Tool] 获取天气失败: {}",
+            e
+        )
+
+        return (
+            "外部天气服务暂时不可用，"
+            "请稍后再试。"
+        )

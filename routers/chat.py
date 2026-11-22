@@ -1,6 +1,8 @@
 # 文件路径: routers/chat.py
+import anyio
 from fastapi import APIRouter, Depends, BackgroundTasks
 from fastapi.responses import StreamingResponse
+from starlette.requests import ClientDisconnect
 from sqlalchemy.ext.asyncio import AsyncSession
 from services import memory_service
 # 导入各个基建模块
@@ -9,6 +11,37 @@ from security import get_current_user
 from schemas import ChatRequest
 from services.agent_service import process_chat_request
 from utils.logger import logger
+
+
+class ManagedStreamingResponse(StreamingResponse):
+    """响应断开或取消时关闭 SSE 迭代器和上游模型连接。"""
+
+    async def __call__(self, scope, receive, send):
+        send_error = None
+        try:
+            # 此版本 Uvicorn 断开后 send 可能直接返回，须同时等待 http.disconnect。
+            async with anyio.create_task_group() as tasks:
+                async def watch_disconnect():
+                    await self.listen_for_disconnect(receive)
+                    tasks.cancel_scope.cancel()
+
+                tasks.start_soon(watch_disconnect)
+                try:
+                    await self.stream_response(send)
+                except OSError as exc:
+                    send_error = exc
+                finally:
+                    tasks.cancel_scope.cancel()
+            if send_error is not None:
+                raise ClientDisconnect() from send_error
+        finally:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await self.body_iterator.aclose()
+                finally:
+                    if self.background is not None:
+                        await self.background()
+
 
 # ==========================================
 # 路由实例初始化
@@ -46,9 +79,10 @@ async def chat_endpoint(
     )
 
     # 3. 流式响应：用 StreamingResponse 包装生成器返回给前端
-    return StreamingResponse(
+    return ManagedStreamingResponse(
         content=response_generator,
-        media_type="text/event-stream"
+        media_type="text/event-stream",
+        background=background_tasks,
     )
 
 
@@ -73,7 +107,7 @@ async def get_history(
     db: AsyncSession = Depends(get_db)
 ):
     # 复用写好的历史记录函数，给前端渲染拉取前50条
-    history = await memory_service.get_chat_history(db, session_id, window_size=50)
+    history = await memory_service.get_chat_history(db, current_user.id, session_id, window_size=50)
     return {"code": 200, "data": history}
 
 
