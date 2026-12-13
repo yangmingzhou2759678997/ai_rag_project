@@ -60,8 +60,10 @@ async def save_knowledge_file(db: AsyncSession, file_name: str, file_content: by
         max_size_mb = settings.max_upload_size // 1024 // 1024
         raise ValueError(f"文件大小不能超过{max_size_mb}MB")
 
-    # 解析保留元素顺序，切分器按正文或表格处理。
+    # 第三步：按文档顺序提取正文和表格
     elements = parse_document(safe_file_name, file_content)
+
+    # 第四步：按元素类型切分，保留每块的来源信息
     chunks = split_document(elements, settings.chunk_size, settings.chunk_overlap)
 
     if not chunks:
@@ -88,7 +90,9 @@ async def save_knowledge_file(db: AsyncSession, file_name: str, file_content: by
 
         # 第七步：写入当前用户的完整新版本
         for chunk, embedding_vector in zip(chunks, embedding_vectors):
-            metadata_info = {**chunk["metadata"], "source": safe_file_name, "file_type": file_extension}
+            metadata_info = chunk["metadata"].copy()
+            metadata_info["source"] = safe_file_name
+            metadata_info["file_type"] = file_extension
             new_document = Document(
                 user_id=user_id, content=chunk["content"], embedding=embedding_vector, metadata_info=metadata_info
             )

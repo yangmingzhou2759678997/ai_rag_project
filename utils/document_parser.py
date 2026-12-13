@@ -135,19 +135,34 @@ def _table_element(rows, headers=None, **metadata):
     }
 
 
+def _set_heading(headings, level, title):
+    """遇到新标题时，只保留它上面的父级。例如 1/2/3 遇到新的 2 后变成 1/新2。"""
+    for old_level in list(headings):
+        if old_level >= level:
+            del headings[old_level]
+    headings[level] = title
+
+
 def parse_markdown(text):
     """按 ATX 标题分段，围栏代码中的 # 仍然属于正文。"""
-    elements, headings, lines, title_lines = [], {}, [], []
+    elements = []
+    headings = {}
+    lines = []
+    title_lines = []
     fence = ""
     for line in text.splitlines():
         marker = re.match(r"^ {0,3}(\x60{3,}|~{3,})(.*)$", line)
         if fence:
             lines.append(line)
-            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
-                fence = ""
+            # 结束围栏必须同符号、长度足够，且后面只有空白。
+            if marker:
+                closing = marker.group(1)
+                tail = marker.group(2).strip()
+                if closing[0] == fence[0] and len(closing) >= len(fence) and not tail:
+                    fence = ""
             continue
         if marker:
-            fence = marker[1]
+            fence = marker.group(1)
             lines.append(line)
             continue
         heading = re.match(r"^ {0,3}(#{1,6})[ \t]+(.+?)\s*$", line)
@@ -156,10 +171,10 @@ def parse_markdown(text):
             continue
         if any(line.strip() for line in lines):
             elements.append(_text_element("\n".join(lines), section_path="/".join(headings.values())))
-        level = len(heading[1])
-        headings = {i: title for i, title in headings.items() if i < level}
-        headings[level] = re.sub(r"\s+#+$", "", heading[2]).strip()
-        title_lines.append(headings[level])
+        level = len(heading.group(1))
+        title = re.sub(r"\s+#+$", "", heading.group(2)).strip()
+        _set_heading(headings, level, title)
+        title_lines.append(title)
         lines = []
     if any(line.strip() for line in lines):
         elements.append(_text_element("\n".join(lines), section_path="/".join(headings.values())))
@@ -168,8 +183,42 @@ def parse_markdown(text):
     return elements
 
 
+def _read_docx_table(table):
+    """合并单元格只读一次，其余位置补空列，避免后面的数据错位。"""
+    headers = []
+    rows = []
+    seen_cells = set()
+    reading_headers = True
+    for row in table.rows:
+        values = [""] * row.grid_cols_before
+        for cell in row.cells:
+            if cell._tc in seen_cells:
+                values.append("")
+            else:
+                values.append(cell.text.strip())
+                seen_cells.add(cell._tc)
+        values.extend([""] * row.grid_cols_after)
+
+        # 只有从表格开头连续标为“重复标题”的行才算表头。
+        if reading_headers:
+            header_flag = row._tr.xpath(
+                "./w:trPr/w:tblHeader[not(@w:val='0' or @w:val='false' or @w:val='off')]"
+            )
+            reading_headers = bool(header_flag)
+        if not any(values):
+            continue
+        if reading_headers:
+            headers.append(values)
+        else:
+            rows.append(values)
+    return headers, rows
+
+
 def parse_docx(file_content):
-    elements, headings, paragraphs, title_lines = [], {}, [], []
+    elements = []
+    headings = {}
+    paragraphs = []
+    title_lines = []
     document = WordDocument(BytesIO(file_content))
     for block in document.iter_inner_content():
         heading = None
@@ -184,23 +233,12 @@ def parse_docx(file_content):
             elements.append(_text_element("\n\n".join(paragraphs), section_path=section))
             paragraphs = []
         if heading and block.text.strip():
-            level = int(heading[1])
-            headings = {i: title for i, title in headings.items() if i < level}
-            headings[level] = block.text.strip()
-            title_lines.append(headings[level])
+            level = int(heading.group(1))
+            title = block.text.strip()
+            _set_heading(headings, level, title)
+            title_lines.append(title)
         elif isinstance(block, Table):
-            headers, rows, seen_cells = [], [], set()
-            reading_headers = True
-            for row in block.rows:
-                values = [""] * row.grid_cols_before
-                for cell in row.cells:
-                    values.append(cell.text.strip() if cell._tc not in seen_cells else "")
-                    seen_cells.add(cell._tc)
-                values.extend([""] * row.grid_cols_after)
-                # 首部明确标记为重复标题的行才是表头。
-                reading_headers = reading_headers and bool(row._tr.xpath("./w:trPr/w:tblHeader[not(@w:val='0' or @w:val='false' or @w:val='off')]"))
-                if any(values):
-                    (headers if reading_headers else rows).append(values)
+            headers, rows = _read_docx_table(block)
             if headers or rows:
                 elements.append(_table_element(rows, headers, section_path=section))
     if paragraphs:
@@ -279,7 +317,12 @@ def parse_xlsx(file_content):
                     if rows or headers:
                         elements.append(_table_element(rows, headers, **metadata))
                     rows, headers = [], []
-                values = [str(value).strip() if value is not None else "" for value in row]
+                values = []
+                for value in row:
+                    if value is None:
+                        values.append("")
+                    else:
+                        values.append(str(value).strip())
                 if any(values):
                     if index == header_row:
                         headers = [values]

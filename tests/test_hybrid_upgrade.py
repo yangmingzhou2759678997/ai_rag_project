@@ -21,6 +21,16 @@ def chunks(name, data, size=350):
 
 
 class StructuredChunksTest(TestCase):
+    def test_text_keeps_boundary_and_separate_metadata(self):
+        elements = document_parser.parse_document("note.txt", "甲乙丙。丁戊己。庚辛".encode())
+        chunks = text_splitter.split_document(elements, 6, 2)
+        self.assertEqual([c["content"] for c in chunks], ["甲乙丙。", "丙。丁戊己。", "己。庚辛"])
+        self.assertEqual([c["metadata"]["chunk_index"] for c in chunks], [0, 1, 2])
+
+    def test_unbroken_text_stops_at_end(self):
+        self.assertEqual(text_splitter._recursive_text("abcdefgh", 5, 2), ["abcde", "defgh"])
+
+
     def test_markdown_heading_path_fences_and_long_body(self):
         data = ("# 主章\n## 空章\n## 实操\n~~~python\n# 只是注释\n~~~\n"
                 + "句子需要有停顿。" * 55 + "\n## 下一节\n只属于下一节").encode()
@@ -83,6 +93,14 @@ class StructuredChunksTest(TestCase):
 
 
 class HybridTest(TestCase):
+    def test_keyword_order_deduplication_and_limit(self):
+        query = "OR or A-1 A-1 " + " ".join(str(i) for i in range(40))
+        words = rag_tool._keyword_query(query).split(" OR ")
+        self.assertEqual(words[:3], ['"or"', '"a-1"', '"0"'])
+        self.assertEqual(len(words), 32)
+        self.assertEqual(words[-1], '"29"')
+
+
     def test_rank_fusion_uses_id_and_keeps_single_route_hits(self):
         dense = [(3, "dense", None), (2, "shared", {"source": "s"}), (1, "same text", {})]
         sparse = [(2, "shared", {"source": "s"}), (4, "same text", {})]

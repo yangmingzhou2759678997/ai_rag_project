@@ -95,48 +95,102 @@ def split_text(text: str, chunk_size: int = 300, chunk_overlap: int = 30) -> lis
 def _recursive_text(text, size, overlap, separators=("\n\n", "\n", "。", "！", "？", "；", ". ", " ")):
     """超长正文先找较自然的边界，找不到才退回固定字符。"""
     if len(text) <= size:
-        return [text] if text.strip() else []
-    if not separators:
-        return [text[start:start + size] for start in range(0, len(text) - overlap, size - overlap)]
+        if text.strip():
+            return [text]
+        return []
 
-    pieces = text.split(separators[0])
+    # 所有自然边界都试过了，最后才用固定窗口。
+    if not separators:
+        chunks = []
+        step = size - overlap
+        for start in range(0, len(text) - overlap, step):
+            chunks.append(text[start:start + size])
+        return chunks
+
+    separator = separators[0]
+    remaining = separators[1:]
+    pieces = text.split(separator)
     if len(pieces) == 1:
-        return _recursive_text(text, size, overlap, separators[1:])
-    chunks, current = [], ""
+        return _recursive_text(text, size, overlap, remaining)
+
+    chunks = []
+    current = ""
     for index, piece in enumerate(pieces):
+        # split 会去掉分隔符，原来的标点和换行要补回去。
         if index < len(pieces) - 1:
-            piece += separators[0]
+            piece += separator
         if not piece:
             continue
-        if len(current) + len(piece) > size:
-            if current.strip():
-                chunks.append(current)
-            take = min(overlap, max(0, size - len(piece)))
-            current = (current[-take:] if take else "") + piece
-            if len(current) > size:
-                parts = _recursive_text(current, size, overlap, separators[1:])
-                chunks.extend(parts[:-1])
-                current = parts[-1] if parts else ""
-        else:
+
+        if len(current) + len(piece) <= size:
             current += piece
+            continue
+
+        if current.strip():
+            chunks.append(current)
+
+        # 这一段本身就放不下，继续按更细的边界拆，最后一块留着接下文。
+        if len(piece) > size:
+            parts = _recursive_text(piece, size, overlap, remaining)
+            current = ""
+            if parts:
+                chunks.extend(parts[:-1])
+                current = parts[-1]
+            continue
+
+        # 先给新段留够空间，再从上一块末尾取重叠文字。
+        take = min(overlap, size - len(piece))
+        if take > 0:
+            current = current[-take:] + piece
+        else:
+            current = piece
+
     if current.strip():
         chunks.append(current)
     return chunks
 
 
 def _escape_cell(value):
-    return value.replace("\\", r"\\").replace("|", r"\|").replace("\r\n", "\n").replace("\n", r"\n")
+    value = value.replace("\\", r"\\")
+    value = value.replace("|", r"\|")
+    value = value.replace("\r\n", "\n")
+    return value.replace("\n", r"\n")
+
+
+def _split_long_row(cells, row_number, prefix, size, overlap):
+    """超长行逐列切分。优先保留表头和行列号，空间不足时先省略表头。"""
+    chunks = []
+    for column_number, cell in enumerate(cells, 1):
+        if not cell:
+            continue
+        position = f"第{row_number}行第{column_number}列："
+        context = prefix + position
+        if len(context) >= size:
+            context = position
+        if len(context) >= size:
+            context = ""
+
+        room = size - len(context)
+        parts = _recursive_text(cell, room, min(overlap, room - 1))
+        for part in parts:
+            chunks.append(context + part)
+    return chunks
 
 
 def _split_table(element, size, overlap):
-    headers = "\n".join(" | ".join(_escape_cell(value) for value in row) for row in element["headers"])
+    header_lines = []
+    for row in element["headers"]:
+        cells = [_escape_cell(value) for value in row]
+        header_lines.append(" | ".join(cells))
+    headers = "\n".join(header_lines)
     rows = element["rows"]
     if not rows:
         return _recursive_text(headers, size, overlap)
     if len(headers) >= size - 1:
-        return _recursive_text(headers, size, overlap) + _split_table(
-            {**element, "headers": []}, size, overlap
-        )
+        # 表头占满窗口时单独切分，剩余数据行不再重复表头。
+        body = element.copy()
+        body["headers"] = []
+        return _recursive_text(headers, size, overlap) + _split_table(body, size, overlap)
 
     prefix = headers + "\n" if headers else ""
     room = size - len(prefix)
@@ -148,17 +202,7 @@ def _split_table(element, size, overlap):
             if current:
                 chunks.append(prefix + current)
                 current = ""
-            # 长单元格的每个续片都带数据行、列序号，避免备注被误读成另一列。
-            for column_number, cell in enumerate(cells, 1):
-                if not cell:
-                    continue
-                column_prefix = f"第{row_number}行第{column_number}列："
-                context = prefix + column_prefix if len(prefix + column_prefix) < size else column_prefix
-                if len(context) >= size:
-                    context = ""
-                cell_room = size - len(context)
-                for part in _recursive_text(cell, cell_room, min(overlap, cell_room - 1)):
-                    chunks.append(context + part)
+            chunks.extend(_split_long_row(cells, row_number, prefix, size, overlap))
             continue
         candidate = f"{current}\n{row}" if current else row
         if len(candidate) > room:
@@ -177,20 +221,32 @@ def split_document(elements: list[dict], chunk_size: int, chunk_overlap: int) ->
         raise ValueError("切分参数必须满足 0 <= overlap < size")
     chunks = []
     for element in elements:
-        metadata = {key: value for key, value in element["metadata"].items() if value}
+        metadata = {}
+        for key, value in element["metadata"].items():
+            if value:
+                metadata[key] = value
+
         if metadata["content_type"] == "table":
             metadata["has_header"] = bool(element["headers"])
             parts = _split_table(element, chunk_size, chunk_overlap)
         else:
             section = metadata.get("section_path")
-            prefix = section + "\n" if section and len(section) < chunk_size // 2 else ""
+            # 章节路径过长时只放进元数据，避免它占用一半以上的正文空间。
+            prefix = ""
+            if section and len(section) < chunk_size // 2:
+                prefix = section + "\n"
             room = chunk_size - len(prefix)
-            parts = [
-                prefix + part.strip("\n") for part in _recursive_text(
-                    element["content"].strip("\n"), room, min(chunk_overlap, room - 1)
-                ) if part.strip()
-            ]
+            overlap = min(chunk_overlap, room - 1)
+            text = element["content"].strip("\n")
+            parts = []
+            for piece in _recursive_text(text, room, overlap):
+                if piece.strip():
+                    parts.append(prefix + piece.strip("\n"))
+
         for part in parts:
             if part.strip():
-                chunks.append({"content": part, "metadata": {**metadata, "chunk_index": len(chunks)}})
+                # 每个块独立保存自己的编号，不能共用可修改的字典。
+                chunk_metadata = metadata.copy()
+                chunk_metadata["chunk_index"] = len(chunks)
+                chunks.append({"content": part, "metadata": chunk_metadata})
     return chunks

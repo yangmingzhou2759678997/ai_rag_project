@@ -55,13 +55,37 @@ def format_reference(item):
 
 def fuse_rankings(dense_rows, keyword_rows):
     """用 Chunk 主键去重，对两路从 1 开始的排名累加 RRF。"""
-    scores, rows = {}, {}
+    scores = {}
+    rows = {}
     for results in (dense_rows, keyword_rows):
-        for rank, row in enumerate(results, 1):
+        for rank, row in enumerate(results, start=1):
             chunk_id = row[0]
             rows[chunk_id] = row
-            scores[chunk_id] = scores.get(chunk_id, 0.0) + 1 / (60 + rank)
-    return [rows[chunk_id] for chunk_id in sorted(rows, key=scores.get, reverse=True)]
+            if chunk_id not in scores:
+                scores[chunk_id] = 0.0
+            scores[chunk_id] += 1 / (60 + rank)
+
+    # 同分时保留首次出现的先后顺序，向量结果先进入字典。
+    ranked_ids = sorted(rows, key=scores.get, reverse=True)
+    fused = []
+    for chunk_id in ranked_ids:
+        fused.append(rows[chunk_id])
+    return fused
+
+
+def _keyword_query(query):
+    """按原顺序保留最多 32 个不同词。引号保护 OR 等英文词。"""
+    terms = []
+    for term in split_search_terms(query):
+        if term not in terms:
+            terms.append(term)
+        if len(terms) == 32:
+            break
+
+    quoted_terms = []
+    for term in terms:
+        quoted_terms.append(f'"{term}"')
+    return " OR ".join(quoted_terms)
 
 
 async def recall_chunks(db: AsyncSession, query: str, user_id: int):
@@ -72,28 +96,29 @@ async def recall_chunks(db: AsyncSession, query: str, user_id: int):
         logger.warning(" [RAG工具] 查询向量不可用：{}，本轮尝试关键词召回。", type(error).__name__)
         query_vector = None
 
-    base = select(Document.id, Document.content, Document.metadata_info).where(Document.user_id == user_id)
-    dense_rows, keyword_rows = [], []
+    # 两路检索都从当前用户的文档中选取候选。
+    base = select(Document.id, Document.content, Document.metadata_info)
+    base = base.where(Document.user_id == user_id)
+    dense_rows = []
+    keyword_rows = []
     try:
         if query_vector is not None:
-            result = await db.execute(
-                base.order_by(Document.embedding.cosine_distance(query_vector), Document.id).limit(settings.recall_top_k)
-            )
+            distance = Document.embedding.cosine_distance(query_vector)
+            dense_query = base.order_by(distance, Document.id).limit(settings.recall_top_k)
+            result = await db.execute(dense_query)
             dense_rows = list(result.all())
 
-        # 引号保护 OR 等英文词，分词器仅输出文本词项，整串作为 SQL 参数绑定。
-        terms = list(dict.fromkeys(split_search_terms(query)))[:32]
-        if terms:
-            terms_query = " OR ".join(f'"{term}"' for term in terms)
+        terms_query = _keyword_query(query)
+        if terms_query:
             vector = literal_column(DOCUMENT_SEARCH_VECTOR)
             tsquery = func.websearch_to_tsquery(
                 literal_column("'pg_catalog.simple'::regconfig"), terms_query
             )
-            result = await db.execute(
-                base.where(vector.bool_op("@@")(tsquery))
-                .order_by(func.ts_rank_cd(vector, tsquery).desc(), Document.id)
-                .limit(settings.recall_top_k)
-            )
+            # PostgreSQL 用 @@ 判断是否命中，再按全文匹配分数从高到低排序。
+            matches = vector.bool_op("@@")(tsquery)
+            score = func.ts_rank_cd(vector, tsquery)
+            keyword_query = base.where(matches).order_by(score.desc(), Document.id)
+            result = await db.execute(keyword_query.limit(settings.recall_top_k))
             keyword_rows = list(result.all())
     finally:
         with anyio.CancelScope(shield=True):
