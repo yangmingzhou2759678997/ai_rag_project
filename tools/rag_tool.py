@@ -2,13 +2,14 @@
 import os
 import httpx
 import anyio
-from sqlalchemy import select
+from sqlalchemy import func, literal_column, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from clients.llm_client import llm_client
 from config import settings
-from models import Document
+from models import DOCUMENT_SEARCH_VECTOR, Document
 from utils.logger import logger
+from utils.search_terms import split_search_terms
 
 
 async def get_text_embedding(text: str) -> list[float]:
@@ -20,8 +21,8 @@ async def get_text_embedding(text: str) -> list[float]:
         )
         return response.data[0].embedding
     except Exception as e:
-        logger.error(f" 向量化转换失败: {e}")
-        raise e
+        logger.error(" 向量化转换失败：{}", type(e).__name__)
+        raise
 
 
 def build_rerank_documents(recall_items: list[dict]) -> list[str]:
@@ -43,46 +44,78 @@ def build_rerank_documents(recall_items: list[dict]) -> list[str]:
     return documents
 
 
-async def search_knowledge_base(db: AsyncSession, query: str, user_id: int) -> str:
-    """
-    RAG检索工具：
-    问题向量化 -> 向量粗排 -> Reranker精排 -> 返回正文和来源文件
-    """
-    logger.info(f" [RAG工具] 开始检索内部知识库: '{query}'")
+def format_reference(item):
+    source = f"【来源文件：{item['source']}】"
+    if item.get("page_number"):
+        source += f"【第{item['page_number']}页】"
+    if item.get("sheet_name"):
+        source += f"【工作表：{item['sheet_name']}】"
+    return f"{source}\n{item['content']}"
 
+
+def fuse_rankings(dense_rows, keyword_rows):
+    """用 Chunk 主键去重，对两路从 1 开始的排名累加 RRF。"""
+    scores, rows = {}, {}
+    for results in (dense_rows, keyword_rows):
+        for rank, row in enumerate(results, 1):
+            chunk_id = row[0]
+            rows[chunk_id] = row
+            scores[chunk_id] = scores.get(chunk_id, 0.0) + 1 / (60 + rank)
+    return [rows[chunk_id] for chunk_id in sorted(rows, key=scores.get, reverse=True)]
+
+
+async def recall_chunks(db: AsyncSession, query: str, user_id: int):
+    """两路共享权限过滤，取完候选即释放只读事务。"""
     try:
-        # ==========================================
-        # 1. 向量化问题
-        # ==========================================
         query_vector = await get_text_embedding(query)
+    except Exception as error:
+        logger.warning(" [RAG工具] 查询向量不可用：{}，本轮尝试关键词召回。", type(error).__name__)
+        query_vector = None
 
-        # ==========================================
-        # 2. 粗排阶段
-        # ==========================================
-        stmt = (
-            select(Document.content, Document.metadata_info)
-            .where(Document.user_id == user_id)
-            .order_by(Document.embedding.cosine_distance(query_vector))
-            .limit(settings.recall_top_k)
-        )
+    base = select(Document.id, Document.content, Document.metadata_info).where(Document.user_id == user_id)
+    dense_rows, keyword_rows = [], []
+    try:
+        if query_vector is not None:
+            result = await db.execute(
+                base.order_by(Document.embedding.cosine_distance(query_vector), Document.id).limit(settings.recall_top_k)
+            )
+            dense_rows = list(result.all())
 
-        try:
-            result = await db.execute(stmt)
-            recall_rows = list(result.all())
-        except BaseException:
-            # 正常查询失败或取消时，都先清理当前只读事务。
-            with anyio.CancelScope(shield=True):
-                await db.rollback()
-            raise
-        # 重排期间只使用已取出的字段，不占用数据库连接。
-        await db.rollback()
+        # 引号保护 OR 等英文词，分词器仅输出文本词项，整串作为 SQL 参数绑定。
+        terms = list(dict.fromkeys(split_search_terms(query)))[:32]
+        if terms:
+            terms_query = " OR ".join(f'"{term}"' for term in terms)
+            vector = literal_column(DOCUMENT_SEARCH_VECTOR)
+            tsquery = func.websearch_to_tsquery(
+                literal_column("'pg_catalog.simple'::regconfig"), terms_query
+            )
+            result = await db.execute(
+                base.where(vector.bool_op("@@")(tsquery))
+                .order_by(func.ts_rank_cd(vector, tsquery).desc(), Document.id)
+                .limit(settings.recall_top_k)
+            )
+            keyword_rows = list(result.all())
+    finally:
+        with anyio.CancelScope(shield=True):
+            await db.rollback()
 
+    if query_vector is None and not keyword_rows:
+        raise RuntimeError("查询向量不可用且关键词无结果")
+    fused = fuse_rankings(dense_rows, keyword_rows)
+    logger.info(" [RAG工具] 向量候选 {} 条，关键词候选 {} 条，融合 {} 条",
+                len(dense_rows), len(keyword_rows), len(fused))
+    return fused[:settings.recall_top_k]
+
+
+async def search_knowledge_base(db: AsyncSession, query: str, user_id: int) -> str:
+    """两路召回、RRF 融合、Reranker 精排后返回正文和来源。"""
+    try:
+        recall_rows = await recall_chunks(db, query, user_id)
         if not recall_rows:
             return "未找到相关内部资料。"
 
         recall_items = []
-
-        for content, metadata_info in recall_rows:
+        for _, content, metadata_info in recall_rows:
             metadata_info = metadata_info or {}
             source = metadata_info.get("source", "未知来源")
             source_file_name = os.path.basename(source)
@@ -90,7 +123,9 @@ async def search_knowledge_base(db: AsyncSession, query: str, user_id: int) -> s
             recall_items.append({
                 "content": content,
                 "source": source_file_name,
-                "chunk_index": metadata_info.get("chunk_index", -1)
+                "chunk_index": metadata_info.get("chunk_index", -1),
+                "page_number": metadata_info.get("page_number"),
+                "sheet_name": metadata_info.get("sheet_name"),
             })
 
         logger.info(f" [RAG工具] 粗排召回 {len(recall_items)} 条，开始重排...")
@@ -103,7 +138,7 @@ async def search_knowledge_base(db: AsyncSession, query: str, user_id: int) -> s
         # ==========================================
         try:
             safe_chunks = build_rerank_documents(recall_items)
-            safe_query = query[:100]
+            safe_query = query[:200]
 
             async with httpx.AsyncClient() as client:
                 payload = {
@@ -166,10 +201,7 @@ async def search_knowledge_base(db: AsyncSession, query: str, user_id: int) -> s
                     raise ValueError(f"Reranker返回无效index：{result_index}")
 
                 if selected_item:
-                    final_chunks.append(
-                        f"【来源文件：{selected_item['source']}】\n"
-                        f"{selected_item['content']}"
-                    )
+                    final_chunks.append(format_reference(selected_item))
 
             # ==========================================
             # 5. 分数阈值过严时保留第一名
@@ -193,10 +225,7 @@ async def search_knowledge_base(db: AsyncSession, query: str, user_id: int) -> s
                     raise ValueError(f"Reranker返回无效index：{first_index}")
 
                 if first_item:
-                    final_chunks.append(
-                        f"【来源文件：{first_item['source']}】\n"
-                        f"{first_item['content']}"
-                    )
+                    final_chunks.append(format_reference(first_item))
 
             if not final_chunks:
                 return "检索到的资料相关性过低，不予参考。"
@@ -213,10 +242,7 @@ async def search_knowledge_base(db: AsyncSession, query: str, user_id: int) -> s
             fallback_chunks = []
 
             for item in recall_items[:3]:
-                fallback_chunks.append(
-                    f"【来源文件：{item['source']}】\n"
-                    f"{item['content']}"
-                )
+                fallback_chunks.append(format_reference(item))
 
             return "\n\n".join(fallback_chunks)
 
@@ -226,10 +252,7 @@ async def search_knowledge_base(db: AsyncSession, query: str, user_id: int) -> s
             fallback_chunks = []
 
             for item in recall_items[:3]:
-                fallback_chunks.append(
-                    f"【来源文件：{item['source']}】\n"
-                    f"{item['content']}"
-                )
+                fallback_chunks.append(format_reference(item))
 
             return "\n\n".join(fallback_chunks)
 

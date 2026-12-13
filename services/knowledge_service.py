@@ -8,9 +8,10 @@ from sqlalchemy.orm import load_only
 from config import settings
 from models import Document
 from tools.rag_tool import get_text_embedding
-from utils.document_parser import extract_document
+from utils.document_parser import parse_document
 from utils.logger import logger
-from utils.text_splitter import split_text
+from utils.search_terms import split_search_terms
+from utils.text_splitter import split_document
 
 
 async def _lock_knowledge_file(db: AsyncSession, user_id: int, file_name: str):
@@ -42,7 +43,7 @@ async def get_same_file_documents(db: AsyncSession, file_name: str, user_id: int
 # 功能 2：上传文件并写入向量数据库
 # ==========================================
 async def save_knowledge_file(db: AsyncSession, file_name: str, file_content: bytes, user_id: int):
-    """完成文本提取、通用切分、向量化和数据库写入。"""
+    """完成文档解析、分流切分、向量化和数据库写入。"""
     safe_file_name = os.path.basename(file_name)
     file_extension = os.path.splitext(safe_file_name)[1].lower().replace(".", "")
     allowed_extensions = []
@@ -59,24 +60,25 @@ async def save_knowledge_file(db: AsyncSession, file_name: str, file_content: by
         max_size_mb = settings.max_upload_size // 1024 // 1024
         raise ValueError(f"文件大小不能超过{max_size_mb}MB")
 
-    # 第三步：把不同格式统一转换成普通文本
-    raw_text = extract_document(safe_file_name, file_content)
+    # 解析保留元素顺序，切分器按正文或表格处理。
+    elements = parse_document(safe_file_name, file_content)
+    chunks = split_document(elements, settings.chunk_size, settings.chunk_overlap)
 
-    if not raw_text or not raw_text.strip():
-        raise ValueError("没有从文件中提取到有效文本")
-
-    # 第四步：所有格式都使用同一个文本切分器
-    text_chunks = split_text(text=raw_text, chunk_size=settings.chunk_size, chunk_overlap=settings.chunk_overlap)
-
-    if not text_chunks:
+    if not chunks:
         raise ValueError("文件切分后没有生成有效文本片段")
 
     try:
         # 第五步：先完成全部向量化，避免等待外部服务时持锁
         embedding_vectors = []
-        for index, chunk in enumerate(text_chunks):
-            logger.info(f" [知识库服务] 正在处理文件 {safe_file_name} | 片段 {index + 1}/{len(text_chunks)}")
-            embedding_vectors.append(await get_text_embedding(chunk))
+        for index, chunk in enumerate(chunks, 1):
+            logger.info(f" [知识库服务] 正在处理文件 {safe_file_name} | 片段 {index}/{len(chunks)}")
+            embedding_vectors.append(await get_text_embedding(chunk["content"]))
+            metadata = chunk["metadata"]
+            search_text = chunk["content"]
+            section = metadata.get("section_path")
+            if section and not search_text.startswith(section + "\n"):
+                search_text = f"{section}\n{search_text}"
+            metadata["search_terms"] = " ".join(split_search_terms(search_text))
 
         # 第六步：锁内重新查询，READ COMMITTED 下可见上一个持锁者的提交
         await _lock_knowledge_file(db, user_id, safe_file_name)
@@ -85,23 +87,21 @@ async def save_knowledge_file(db: AsyncSession, file_name: str, file_content: by
             await db.delete(old_document)
 
         # 第七步：写入当前用户的完整新版本
-        for index, (chunk, embedding_vector) in enumerate(zip(text_chunks, embedding_vectors)):
-            metadata_info = {
-                "source": safe_file_name,
-                "file_type": file_extension,
-                "chunk_index": index
-            }
-            new_document = Document(user_id=user_id, content=chunk, embedding=embedding_vector, metadata_info=metadata_info)
+        for chunk, embedding_vector in zip(chunks, embedding_vectors):
+            metadata_info = {**chunk["metadata"], "source": safe_file_name, "file_type": file_extension}
+            new_document = Document(
+                user_id=user_id, content=chunk["content"], embedding=embedding_vector, metadata_info=metadata_info
+            )
             db.add(new_document)
 
         # 第八步：统一提交并释放事务锁
         await db.commit()
-        logger.info(f" [知识库服务] 文件 {safe_file_name} 写入完成，共 {len(text_chunks)} 个片段")
+        logger.info(f" [知识库服务] 文件 {safe_file_name} 写入完成，共 {len(chunks)} 个片段")
 
         return {
             "file_name": safe_file_name,
             "file_type": file_extension,
-            "chunk_count": len(text_chunks)
+            "chunk_count": len(chunks)
         }
     except Exception as error:
         await db.rollback()

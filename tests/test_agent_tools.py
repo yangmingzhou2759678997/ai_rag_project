@@ -310,19 +310,49 @@ class IsolationAndStreamTest(unittest.IsolatedAsyncioTestCase):
         db = SimpleNamespace(execute=AsyncMock(return_value=result), rollback=AsyncMock())
         with patch.object(rag_tool, "get_text_embedding", new=AsyncMock(return_value=[0.0] * 1024)):
             answer = await rag_tool.search_knowledge_base(db, "内部流程", user_id=12)
-        statement = db.execute.call_args.args[0].compile(dialect=postgresql.dialect())
-        sql = str(statement)
-        self.assertLess(sql.index("WHERE documents.user_id"), sql.index("ORDER BY"))
-        self.assertLess(sql.index("ORDER BY"), sql.index("LIMIT"))
-        self.assertEqual(statement.params["user_id_1"], 12)
+        self.assertEqual(db.execute.await_count, 2)
+        for call in db.execute.await_args_list:
+            statement = call.args[0].compile(dialect=postgresql.dialect())
+            sql = str(statement)
+            self.assertLess(sql.index("WHERE documents.user_id"), sql.index("ORDER BY"))
+            self.assertLess(sql.index("ORDER BY"), sql.index("LIMIT"))
+            self.assertEqual(statement.params["user_id_1"], 12)
+        self.assertIn("@@", str(statement))
         db.rollback.assert_awaited_once()
         self.assertIn("未找到", answer)
+
+    async def test_v21_rerank_query_and_threshold(self):
+        rows = [(1, "高分", {}), (2, "边界", {}), (3, "低分", {})]
+        query = "问" * 200 + "尾部"
+        sent = {}
+
+        def rerank(request):
+            sent.update(json.loads(request.content))
+            return httpx.Response(200, json={"results": [
+                {"index": 0, "relevance_score": 0.9},
+                {"index": 1, "relevance_score": 0.10},
+                {"index": 2, "relevance_score": 0.09},
+            ]})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(rerank))
+        with (
+            patch.object(rag_tool, "recall_chunks", new=AsyncMock(return_value=rows)),
+            patch.object(rag_tool.httpx, "AsyncClient", return_value=client),
+            patch.object(rag_tool.settings, "rerank_top_k", 5),
+            patch.object(rag_tool.settings, "rerank_score_threshold", 0.10),
+        ):
+            answer = await rag_tool.search_knowledge_base(None, query, user_id=12)
+        self.assertEqual(sent["query"], "问" * 200)
+        self.assertEqual(sent["top_n"], 5)
+        self.assertIn("高分", answer)
+        self.assertIn("边界", answer)
+        self.assertNotIn("低分", answer)
 
     async def test_rag_uses_original_index_and_preserves_fallbacks(self):
         for score, expected in ((0.99, "第二段"), (0.0, "第二段"), (None, "第一段")):
             with self.subTest(score=score):
                 result = SimpleNamespace(all=lambda: [
-                    ("第一段", {"source": "first.txt"}), ("第二段", {"source": "second.txt"}),
+                    (1, "第一段", {"source": "first.txt"}), (2, "第二段", {"source": "second.txt"}),
                 ])
                 db = SimpleNamespace(execute=AsyncMock(return_value=result), rollback=AsyncMock())
 
@@ -540,13 +570,17 @@ class PublicWebToolTest(unittest.IsolatedAsyncioTestCase):
                 {"title": "Invalid URL", "url": "file:///etc/passwd", "content": "Summary"},
                 {"title": "Invalid host", "url": "https:///path", "content": "Summary"},
                 {"title": "Invalid port", "url": "https://example.org:abc", "content": "Summary"},
+                {"title": "Port zero", "url": "https://example.org:0", "content": "Summary"},
+                {"title": "Userinfo", "url": "https://fake@other.example", "content": "Summary"},
+                {"title": "Embedded space", "url": "https://example.org/a b", "content": "Summary"},
+                {"title": "Backslash", "url": "https://example.org/a\\b", "content": "Summary"},
             ]
             for index in range(7):
                 entries.append({
                     "title": "Title " + "t" * 250,
                     "url": f"https://example.org/{index}",
                     "content": "Summary " + "s" * 1200,
-                    "score": 0.8 if index == 0 else "invalid",
+                    "score": [0.8, "invalid", True, -0.1, 1.1, None, None][index],
                     "published_date": "2026-01-01",
                 })
             return httpx.Response(200, json={"results": entries})
@@ -572,7 +606,8 @@ class PublicWebToolTest(unittest.IsolatedAsyncioTestCase):
             "title": "Title " + "t" * 194, "url": "https://example.org/0",
             "content": "Summary " + "s" * 992, "score": 0.8,
         })
-        self.assertEqual(set(results[1]), {"title", "url", "content"})
+        for item in results[1:]:
+            self.assertEqual(set(item), {"title", "url", "content"})
 
     async def test_invalid_queries_and_missing_key_do_not_create_client(self):
         with patch.object(public_web_tool.httpx, "AsyncClient") as client:
@@ -589,7 +624,17 @@ class PublicWebToolTest(unittest.IsolatedAsyncioTestCase):
             client.assert_not_called()
 
     async def test_http_errors_do_not_retry_or_log_key(self):
-        for status in (301, 400, 401, 403, 429, 432, 433, 500, 503):
+        for status, expected_message in (
+            (301, "Tavily 返回非成功状态。"),
+            (400, "Tavily 返回非成功状态。"),
+            (401, "Tavily 认证或权限校验失败。"),
+            (403, "Tavily 认证或权限校验失败。"),
+            (429, "Tavily 请求频率受限。"),
+            (432, "Tavily 返回非成功状态。"),
+            (433, "Tavily 返回非成功状态。"),
+            (500, "Tavily 服务暂时不可用。"),
+            (503, "Tavily 服务暂时不可用。"),
+        ):
             with self.subTest(status=status):
                 requests = []
                 logs = []
@@ -605,6 +650,7 @@ class PublicWebToolTest(unittest.IsolatedAsyncioTestCase):
                     public_web_tool.logger.remove(sink_id)
                 self.assertEqual(result["status"], "error")
                 self.assertEqual(result["http_status"], status)
+                self.assertEqual(result["message"], expected_message)
                 self.assertEqual(result["results"], [])
                 self.assertEqual(len(requests), 1)
                 self.assertIn(str(status), "".join(logs))

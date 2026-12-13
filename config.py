@@ -16,12 +16,12 @@ class Settings(BaseSettings):
     # =========================
     embedding_model: str = "BAAI/bge-m3"
 
-    chunk_size: int = 350
-    chunk_overlap: int = 50
+    chunk_size: int = 300
+    chunk_overlap: int = 30
 
-    recall_top_k: int = 10
+    recall_top_k: int = 30
     rerank_top_k: int = 5
-    rerank_score_threshold: float = 0.25
+    rerank_score_threshold: float = 0.10
 
     # =========================
     # Reranker

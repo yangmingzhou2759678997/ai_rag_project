@@ -1,35 +1,18 @@
-# 覆盖替换文件路径: clients/llm_client.py
 from openai import AsyncOpenAI, pydantic_function_tool
 from openai.types.chat import ChatCompletionMessage
 from pydantic import BaseModel, ConfigDict, Field
 from config import settings
 from utils.logger import logger
 import json
-from threading import Lock
 
 
-# 创建单例
-class OpenAIClient:
-    _instance: AsyncOpenAI | None = None
-    _lock: Lock = Lock()
-
-    def __new__(cls):
-        if cls._instance is None:
-            with cls._lock:
-                if cls._instance is None:
-                    try:
-                        cls._instance = AsyncOpenAI(
-                            api_key=settings.openai_api_key,
-                            base_url=settings.openai_base_url
-                        )
-                        logger.info(" 成功建立大模型云端异步连接客户端！")
-                    except Exception as e:
-                        logger.error(f" 大模型客户端初始化失败: {e}")
-                        raise e
-        return cls._instance
-
-
-llm_client = OpenAIClient()
+# ==========================================
+# 第一部分：创建客户端
+# ==========================================
+llm_client = AsyncOpenAI(
+    api_key=settings.openai_api_key,
+    base_url=settings.openai_base_url,
+)
 
 
 # ==========================================

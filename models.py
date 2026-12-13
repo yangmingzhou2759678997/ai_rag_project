@@ -4,11 +4,15 @@ from typing import List, Optional
 
 from sqlalchemy.dialects.postgresql import JSONB
 
-from sqlalchemy import String, Text, DateTime, ForeignKey, Integer
+from sqlalchemy import String, Text, DateTime, ForeignKey, Integer, Index, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from pgvector.sqlalchemy import Vector
 
 from database import Base
+
+
+# 查询和新表索引使用相同表达式。旧 Chunk 缺少词项时得到空 tsvector。
+DOCUMENT_SEARCH_VECTOR = "to_tsvector('pg_catalog.simple'::regconfig, coalesce(metadata_info ->> 'search_terms', ''))"
 
 
 # ==========================================
@@ -35,6 +39,7 @@ class User(Base):
 # ==========================================
 class Document (Base):
     __tablename__ = "documents"
+    __table_args__ = (Index("ix_documents_search_terms", text(DOCUMENT_SEARCH_VECTOR), postgresql_using="gin"),)
     id:Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     content: Mapped[str] = mapped_column(Text, nullable=False)
