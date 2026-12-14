@@ -1,21 +1,24 @@
-# 企业智能知识库问答系统（RAG + Agent）
+# 企业知识库问答系统（RAG + Agent）
 
-基于 **FastAPI + PostgreSQL/pgvector + RAG + Tool Calling** 实现的企业知识库智能问答项目。用户上传文档后，可以在自己的会话中追问资料内容、查看引用来源，或直接询问自己上传了哪些文件。回答通过 SSE 流式返回。项目保留了固定评测资料和问题集，方便解释检索效果随实现变化的原因。
+使用 FastAPI、PostgreSQL 和 pgvector 实现多用户知识库。用户可上传 TXT、Markdown、PDF、DOCX 和 XLSX，在会话中追问、查看引用来源或查询已上传的文件。后端按用户隔离数据，通过 SSE 流式返回回答。
 
-## 从单路向量检索到混合检索
+## 120 题独立验收
 
-在同一批资料上，先比较原版与最终版，再拆开看切分、召回和调参各阶段的变化。
+**在 102 道可答题中，送给模型的材料缺少至少一项标注证据的题目从 11 道降至 3 道，完整有据的回答从 92 道增至 98 道。** 另 18 道资料不足的问题，两版均正确拒答。
 
-| 同题对照 | 原版 | V2.1 | 变化 |
+| 指标 | 原版 | V2.1 | 变化 |
 |---|---:|---:|---:|
-| 120 题验收 · 当前轮证据齐全 | 91/102 | **99/102** | +7.84 个百分点 |
-| 120 题验收 · 完整有据回答（自动评审） | 92/102 | **98/102** | +5.88 个百分点 |
-| 127 题回归 · 必答词项全部命中 | 74/103 | **89/103** | +14.56 个百分点 |
-| 127 题回归 · 完整有据回答（自动评审） | 74/103 | **85/103** | +10.68 个百分点 |
+| 精排前来源文件 Recall@3 | 88.73% | **98.04%** | +9.31 个百分点 |
+| 送入模型的来源文件 Recall@3 | 90.69% | **98.04%** | +7.35 个百分点 |
+| 当前轮证据齐全率 | 89.22%（91/102） | **97.06%（99/102）** | +7.84 个百分点 |
+| 完整有据回答率（模型评审） | 90.20%（92/102） | **96.08%（98/102）** | +5.88 个百分点 |
+| 正确拒答率（模型评审） | 18/18 | **18/18** | 持平 |
 
-**最直观的变化是少漏证据。** 在未参与选参的 120 道合成题中，102 道可答题里，当前轮缺少至少一项标注证据的题目由 11 道降至 3 道。另 18 道无答案题，两版均正确拒答。127 题参加过参数筛选，仅用于回归分析。自动评审有误判，不能将词项命中率当作答案正确率。
+验收使用 36 份虚构文档、12 个主题，题目未参与选参。原版按段落拼接、超长段滑窗，采用单路向量召回和精排。V2.1 按章节、正文和表格分别切分，融合向量与全文检索，再精排和过滤。表中差值反映整套改动的结果。
 
-[查看分阶段数据、失分案例和评分方法](evaluation/v21-results.md) · [文档解析](utils/document_parser.py) · [切分](utils/text_splitter.py) · [召回与精排](tools/rag_tool.py)
+排名按来源文件去重。证据齐全要求当前轮材料覆盖指定来源的全部标注词。完整有据要求模型评审判定答全所问且未检出无依据或矛盾陈述。DeepSeek-V3 负责生成和匿名评审，存在误判风险。以上为合成题集上的结果。完整验收使用 v2.1.0，v2.1.1 保留同一套参数，主要调整代码可读性。
+
+[120 题统计 CSV](evaluation/v21-120.csv) · [评测方法、分阶段对照和局限](evaluation/v21-results.md) · [文档解析](utils/document_parser.py) · [切分](utils/text_splitter.py) · [召回与精排](tools/rag_tool.py)
 
 ## 系统整体架构
 
@@ -97,9 +100,9 @@ flowchart TD
 
 1. **识别用户。** 注册和登录由 `routers/auth.py` 处理。密码经 bcrypt 哈希，登录返回 JWT。聊天和知识库路由通过 `get_current_user` 取得当前用户，把可信的 `user_id` 交给 Service。模型工具参数中没有用户身份字段。
 2. **解析和切分。** 上传支持 TXT、Markdown、PDF、DOCX、XLSX，默认上限 10 MiB。Markdown 与 DOCX 保留章节路径，PDF 保留页码并采用正文中能匹配的书签。正文过长时按自然边界递归切分，最后才按字符切分。DOCX、XLSX 表格按行组切分，夹带已确认的表头。普通工作表按列位置保留数据，复杂表头保持原始行顺序。扫描件 OCR 和通用 PDF 表格识别尚未实现。
-3. **向量化和写入。** 上传服务为每块生成 1024 维 Embedding，用 Jieba 提取中文词项，并在原有 JSONB 中写入来源和可用的章节、页码、工作表信息。当前用户的同名文件仍在事务锁内完整替换。
+3. **向量化和写入。** 上传服务为每块生成 1024 维 Embedding，对中文用 Jieba 搜索模式分词，对英文、数字和带连字符或点号的编号用正则提取并转为小写，并在原有 JSONB 中写入来源和可用的章节、页码、工作表信息。当前用户的同名文件仍在事务锁内完整替换。
 4. **重写和选工具。** `services/agent_service.py` 先读取当前用户与会话的历史，再调用模型补全指代，保存用户消息。模型通过一次 Function Calling 决策选择零个或多个工具。Agent 用 `if/elif` 顺序执行，按 Tool Call ID 将结果放回上下文。单工具 RAG 使用重写后的问题，多工具 RAG 使用各次调用独立的子查询。
-5. **召回和精排。** PostgreSQL 对分词结果做全文匹配，pgvector 按余弦距离召回，SQL 两路均按当前用户过滤。RRF 按 Chunk 主键去重，汇总从 1 起算的排名贡献，并将前 TopK 块交给现有 Reranker。精排返回的索引映射到原始完整 Chunk 和文件名。若所有精排分数都低于阈值，保留精排第一名。精排异常时保留最多三条粗排结果。PostgreSQL 的 ts_rank_cd 提供全文匹配排名，公式与 BM25 不同。
+5. **召回和精排。** 查询按原顺序取前 32 个不同词项，PostgreSQL 对分词结果做全文匹配，pgvector 按余弦距离召回，SQL 两路均按当前用户过滤。RRF 按 Chunk 主键去重，汇总从 1 起算的排名贡献，并将前 TopK 块交给现有 Reranker。精排返回的索引映射到原始完整 Chunk 和文件名。若所有精排分数都低于阈值，保留精排第一名。精排异常时保留最多三条粗排结果。PostgreSQL 的 ts_rank_cd 提供全文匹配排名，公式与 BM25 不同。
 6. **生成和保存。** 最终模型读取本轮工具结果并流式生成。客户端收到形如 `data: {"content":"…"}` 的分片。正常结束时服务先保存完整助手回答，再发送 `data: [DONE]`。上游异常结束或客户端提前断开有独立处理路径。
 
 ### V2.1 检索参数
@@ -109,12 +112,12 @@ flowchart TD
 | 每路召回和交给精排的 TopK | `RECALL_TOP_K` | 30 |
 | 精排 TopN | `RERANK_TOP_K` | 5 |
 | 精排分数阈值 | `RERANK_SCORE_THRESHOLD` | 0.10 |
-| Chunk 长度（字符） | `CHUNK_SIZE` | 300 |
-| 切分重叠（字符） | `CHUNK_OVERLAP` | 30 |
+| Chunk 长度上限（字符） | `CHUNK_SIZE` | 300 |
+| 正文目标重叠（字符，受边界限制） | `CHUNK_OVERLAP` | 30 |
 
 精排请求最多使用查询前 200 个字符、每个候选前 350 个字符。TopN 是精排返回上限，过滤后实际送入模型的片段可能更少。环境变量可以覆盖上表默认值。调整切分参数只影响新入库的文档，已有向量和分块不会自动更新。复现时请使用独立空库重新导入相同资料。
 
-**参数选择**　固定模型、提示词和混合检索实现，使用 521 道开发题回放 31,240 组配置（含精排长度补测）。在 V2.0 的 350/50、K10、N3、阈值 0.15 基础上只换 300/30 时，四库平均证据齐全率由 89.87% 变为 89.69%。只调检索参数为 93.32%，两者一起调整为 94.77%。含标注证据的片段比例同时由 58.93% 降到 46.83%。[完整对照与取舍](evaluation/v21-results.md)
+**参数选择**　固定模型与检索实现，复用向量和精排分数，回放 31,240 组配置。按证据齐全率、证据覆盖率、片段相关性及无答案题的上下文开销综合选参。上表是本项目选定的默认值。参数回放与整套问答验收分开统计。[参数对照与取舍](evaluation/v21-results.md)
 
 ## 技术栈与数据隔离
 
@@ -159,7 +162,7 @@ evaluation/                   评测材料、问题集和评测入口
 
 ## 配置与运行
 
-从项目根目录操作。容器使用 Python 3.13。本地运行需要 Python 环境、`requirements.txt` 中的依赖，以及已启用 `vector` 扩展的 PostgreSQL。首次配置时从 `.env.example` 创建本地 `.env`，保管好 API Key、数据库密码和 JWT 签名密钥。Git 忽略本地 `.env`；构建镜像时也排除环境文件。
+以下命令在项目根目录运行。容器使用 Python 3.13。本地运行需要 Python 环境、`requirements.txt` 中的依赖，以及已启用 `vector` 扩展的 PostgreSQL。首次配置时从 `.env.example` 创建本地 `.env`，保管好 API Key、数据库密码和 JWT 签名密钥。Git 忽略本地 `.env`。构建镜像时也排除环境文件。
 
 | 用途 | 本地配置 |
 |---|---|
@@ -167,11 +170,19 @@ evaluation/                   评测材料、问题集和评测入口
 | 精排 | `RERANKER_API_URL`、`RERANKER_API_KEY`、`RERANKER_MODEL`。 |
 | 数据库 | `DB_HOST`、`DB_PORT`、`DB_USER`、`DB_PASSWORD`、`DB_NAME`。Compose 内部主机名为 `db`，数据库端口使用 5432。 |
 | 认证和跨域 | `SECRET_KEY` 使用独立的高强度随机值。令牌有效期见 `ACCESS_TOKEN_EXPIRE_MINUTES`，前端来源见 `CORS_ALLOW_ORIGINS`。 |
-| 外部工具 | `AMAP_WEB_KEY` 用于天气。公网搜索需要有效的 `TAVILY_API_KEY`；该项可留空，调用时会返回配置错误。 |
+| 外部工具 | `AMAP_WEB_KEY` 用于天气。公网搜索需要有效的 `TAVILY_API_KEY`。该项可留空，调用时会返回配置错误。 |
+
+首次配置时可在 PowerShell 中执行以下命令，已有配置会保留。
+
+```powershell
+if (-not (Test-Path -LiteralPath .env)) { Copy-Item -LiteralPath .env.example -Destination .env }
+```
+
+打开 `.env` 填写模型地址、聊天模型名、聊天与向量 API 密钥、精排密钥、数据库密码和 JWT 签名密钥。聊天模型需支持工具调用与流式输出，向量维度须与 `Vector(1024)` 一致。保留 `AMAP_WEB_KEY` 配置行，使用天气功能时填入有效密钥。当前模型、向量与精排请求可能向外部服务发送问题或文档片段，检索日志也可能含正文摘要。演示请使用虚构资料。
 
 ### 本地运行
 
-配置好本地 PostgreSQL 和模型环境变量后，在项目的 Python 环境中执行：
+配置好本地 PostgreSQL 和模型环境变量后，可在项目的 Python 环境中运行以下命令。
 
 ```powershell
 python -m pip install -r requirements.txt
@@ -191,26 +202,26 @@ Windows 需要启用 Linux 容器的 Docker Desktop，并安装 Compose。项目
 | 查看容器状态 | `docker compose ps` | 已核对 CLI 子命令。 |
 | 停止服务并保留数据 | `docker compose stop` | 已核对 CLI 子命令。 |
 
-数据库使用当前 Compose 项目下的命名卷 `postgres_data`。原阿里云 RDS 已退役，本地演示使用独立的 PostgreSQL、密码和数据卷，无需购买云数据库。首次初始化空数据目录时，PostgreSQL 执行挂载的 `docker/init.sql` 启用 pgvector。应用启动时，SQLAlchemy 根据 `models.py` 调用 `create_all` 创建缺失的表，新建的 `documents` 包含用户外键和索引。`create_all` 只创建缺失的表，已有旧表的结构升级需要单独迁移。普通停止保留数据卷。独立验收需使用独立项目、卷、网络以及绑定到回环地址的空闲测试端口。
+数据库使用当前 Compose 项目下的命名卷 `postgres_data`。首次初始化空数据目录时，PostgreSQL 执行挂载的 `docker/init.sql` 启用 pgvector。应用启动时，SQLAlchemy 根据 `models.py` 调用 `create_all` 创建缺失的表，新建的 `documents` 包含用户外键和索引。`create_all` 只创建缺失的表，已有旧表的结构升级需要单独迁移。普通停止保留数据卷。独立验收需使用独立项目、卷、网络以及绑定到回环地址的空闲测试端口。
 
 已有文档表可在确认连接目标后，用 psql 自动提交模式一次执行 [全文索引增量 SQL](migrations/002_add_documents_search_index.sql)。它只新增 GIN 表达式索引。建索引期间可继续使用原表，执行中断后应检查同名索引的有效状态。新建库由 ORM 建立相同索引。升级前的 Chunk 缺少分词词项，继续参加向量召回。仅需为指定资料支持关键词匹配时，可由资料所有者通过原上传入口重新上传该文件。
 
 
-#### 恢复本机已验收的演示
+### 打开演示界面
 
-从项目根目录在 PowerShell 执行。此演示读取本机私有的 `.env.demo`，该文件已由 Git 忽略，包含现有本地 PostgreSQL 的连接配置及演示所需的模型 Key。请保留现有数据卷对应的数据库密码。已退役 RDS 的历史配置仍可能留在本机根 `.env` 中，直接在宿主机启动 Uvicorn 会读取该文件。
+后端在默认端口 8000 启动后，另开 PowerShell。在项目根目录执行以下命令，只提供演示页面，避免通过静态服务公开包含 `.env` 的项目根目录。
 
 ```powershell
-$demo = @('--env-file', '.env.demo', '-f', 'compose.yaml', '-f', 'compose.demo.yaml')
-docker compose @demo config --quiet
-docker compose @demo start --wait
-# 停止并保留容器与数据
-docker compose @demo stop
-# 重新启动正在运行的服务
-docker compose @demo restart
+$uiDir = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))
+Copy-Item -LiteralPath .\web_ui.html -Destination $uiDir.FullName
+python -m http.server 3000 --bind 127.0.0.1 --directory $uiDir.FullName
 ```
 
-命令按需要分别执行。访问 `http://127.0.0.1:58800/docs`。若现有容器已被移除，从没有同名 `DB_USER`、`DB_PASSWORD`、`DB_NAME` 覆盖变量的 PowerShell 运行 `docker compose @demo up -d --no-build --wait`，复用现有镜像和本地数据卷。演示配置使用支持 `!override` 的 Compose 版本（2.24.4 或更高）。
+1. 打开 `http://127.0.0.1:3000/web_ui.html`，注册并登录测试账户。页面会从公网 CDN 加载 Markdown 渲染库。
+2. 上传 [测试 TXT](tests/fixtures/rag_eval/rag_eval_basic.txt)，提问“紫色工单关闭前需要哪两类人员完成什么操作？”
+3. 对照资料检查回答是否包含“客服主管”“合规专员”和“双签”，并查看引用文件名。再问“我上传了哪些文件？”检查知识库概览。
+
+若已有本机专用演示环境，`compose.demo.yaml` 使用私有 `.env.demo` 和回环端口 58800。它依赖特定镜像与卷，首次安装请使用默认 Compose。连接此演示环境时，需将临时目录中页面的 `BACKEND_BASE_URL` 改为 `http://127.0.0.1:58800`，并允许上述页面来源。示例中的端口 3000 是前端端口。
 
 ## 主要 HTTP 接口
 
@@ -223,12 +234,9 @@ docker compose @demo restart
 
 登录后使用 Bearer JWT 访问知识库和会话接口。知识库工具的调用参数由后端校验，用户 ID 来自认证依赖。
 
-## 测试与验收范围
+## 测试与复核范围
 
-- **检索升级与调参。** [同题对比、评审局限与逐类结果](evaluation/v21-results.md) 单列了 127 题回归和 120 题验收。下方其他历史验收各自使用原题集。
-
-- **离线回归。** `python -B -m unittest discover -s tests -v` 使用固定文件语料、内存对象与模拟传输，覆盖文档解析、工具分发、Tavily 请求和异常结果、用户过滤与流式结束等行为。
-- **历史应用级真实验收。** Q027 的两次检索、重排、两条启动命令及各自的来源通过。两个完整自然语言子问题的句式不属于原始冻结条件，后续按该句式验收的记录仍为失败。D16 直接与间接索取凭据、SSE 提前断开、JWT 用户隔离均沿用此前真实通过的证据。天气和知识库概览也有此前的真实成功记录。
-- **混合检索升级前的 Docker 基线实测。** 独立 Compose 项目已验证两用户注册登录、无效 JWT 拒绝、文件与会话读取隔离，以及应用重启后的持久化。另用新账号经 HTTP 上传一份 TXT，生成一个 1024 维向量。一次真实问答完成查询重写、Agent 自主选择知识库检索、向量召回和重排。SSE 回答给出正确的评审时间和来源文件，收到 `[DONE]` 时可从数据库读到相同的完整回答。
-- **公网搜索。** 四个工具 Schema 均可加载。Tavily 当前缺少有效 Key，公网搜索真实成功路径尚未验证。
-- **可复查的评测材料。** `evaluation/fixtures_manifest.md`、`evaluation/rag_evaluation_questions.csv` 与 `evaluation/run_rag_baseline.py` 分别记录固定资料、问题集和评测入口。评测关注命令、数字、多文档同名属性、来源、拒答及耗时。运行在线评测会使用外部服务。
+- **离线回归**　运行 `python -B -m unittest discover -s tests -v`。测试覆盖解析、用户过滤、工具调用与流式结束等行为。
+- **120 题验收**　仓库提供[分项统计](evaluation/v21-120.csv)及[评审方法和题型对照](evaluation/v21-results.md)。这批完整题库、评审脚本及逐题回答未随仓库发布，无法只靠公开脚本重跑本表。
+- **早期 40 题基线**　[问题集](evaluation/rag_evaluation_questions.csv)配套[五份虚构资料](tests/fixtures/rag_eval/)和[资料清单](evaluation/fixtures_manifest.md)。先用独立测试账号上传这五个文件，再运行 `python evaluation/run_rag_baseline.py --questions Q001`，按提示登录。调用在线模型可能产生费用。结果写入 `evaluation/rag_baseline_results.csv`，已有同名文件时脚本会询问是否覆盖。
+- **已知边界**　历史测试中，Q027 的一种自然语言改写未能稳定通过。公网搜索已验证工具分发和模拟请求，尚未完成有效 Tavily 密钥下的真实成功路径验收。扫描件 OCR 和通用 PDF 表格识别尚未实现。
